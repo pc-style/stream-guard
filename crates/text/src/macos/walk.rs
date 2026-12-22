@@ -333,6 +333,7 @@ impl Walk<'_> {
         // In a page, text without a visible place of its own is out of view.
         let hidden = place.page.and_then(|_| values.nowhere(POSITION, SIZE));
         if let Some(corner) = hidden {
+            let corner = (corner.x, corner.y);
             self.found.hidden.push((element.clone(), corner));
         } else if shown.is_some() || frame.is_none() || place.page.is_none() {
             let piece = Piece {

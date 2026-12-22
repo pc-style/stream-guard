@@ -287,7 +287,13 @@ impl TextReader for Reader {
                 return Some(vec![window.frame]);
             }
             if let Some(from) = piece.whole.filter(|_| !now.trail.is_empty()) {
-                now.trail.iter().for_each(|to| window.drift.add(&from, to));
+                for (to, in_view) in &now.trail {
+                    if *in_view {
+                        window.drift.add(&from, to);
+                    } else {
+                        window.drift.add_gone(&from, to);
+                    }
+                }
                 // It showed when it was read, even if it had left that place when it was located.
                 places = places.filter(|places| is_hidden || !places.is_empty());
             }

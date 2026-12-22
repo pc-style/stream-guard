@@ -50,6 +50,19 @@ impl Drift {
         self.down = down.into_iter().fold(self.down, f64::max);
     }
 
+    /// Notes that something went out of view at `to`, so how far the text around it went is unknown.
+    pub fn add_gone(&mut self, from: &Rect, to: &Rect) {
+        // Further than any window is large.
+        const FAR: f64 = 100_000.0;
+        let mut way = Self::default();
+        way.add(from, to);
+        let far = |by: f64| if by > 0.0 { FAR } else { 0.0 };
+        self.left = self.left.max(far(way.left));
+        self.right = self.right.max(far(way.right));
+        self.up = self.up.max(far(way.up));
+        self.down = self.down.max(far(way.down));
+    }
+
     /// Everywhere that something at `rect` may have gone.
     pub fn applied(&self, rect: &Rect) -> Rect {
         Rect::new(

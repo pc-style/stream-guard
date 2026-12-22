@@ -156,21 +156,24 @@ impl Scanner {
 }
 
 impl CoverSet {
-    /// Adds the places where the secrets of some windows went after `reading`, where they showed.
+    /// Adds the places where the secrets of some windows went after `reading`.
     pub fn stray(&mut self, reading: &Reading, drifts: &[Drift]) {
         for (depth, window) in reading.windows.iter().enumerate() {
             let Some(drift) = drifts.iter().find(|drift| drift.window == window.id) else {
                 continue;
             };
+            // What was behind other windows only shows where these end.
             let visible = visible_parts(window, &reading.windows[..depth]);
-            let secrets = self.covers.iter().chain(&self.out_of_view);
-            for cover in secrets.filter(|cover| cover.window == window.id) {
-                let all = drift.applied(&cover.rect);
-                let parts = visible.iter().filter_map(|part| part.intersection(&all));
-                self.strayed.extend(parts.map(|rect| Cover {
-                    rect,
-                    ..cover.clone()
-                }));
+            let all = [usable_or(window.frame, EVERYWHERE)];
+            for (secrets, parts) in [(&self.covers, &all[..]), (&self.out_of_view, &visible)] {
+                for cover in secrets.iter().filter(|cover| cover.window == window.id) {
+                    let way = drift.applied(&cover.rect);
+                    let parts = parts.iter().filter_map(|part| part.intersection(&way));
+                    self.strayed.extend(parts.map(|rect| Cover {
+                        rect,
+                        ..cover.clone()
+                    }));
+                }
             }
         }
     }
@@ -2023,9 +2026,9 @@ mod tests {
         };
         // First cut off at the top of the page, then further down than it was read.
         let read = Rect::new(0.0, 300.0, 120.0, 16.0);
-        drift.add(&read, &Rect::new(0.0, 100.0, 120.0, 0.0));
+        drift.add(&read, &Rect::new(0.0, 100.0, 120.0, 6.0));
         drift.add(&read, &Rect::new(0.0, 340.0, 120.0, 16.0));
-        assert_eq!((drift.up, drift.down), (216.0, 40.0));
+        assert_eq!((drift.up, drift.down), (210.0, 40.0));
         assert_eq!((drift.left, drift.right), (0.0, 0.0));
 
         // Two windows are in front of it, one above the other, with a gap at 200 to 220.
@@ -2042,6 +2045,11 @@ mod tests {
         set.stray(&reading, &[drift]);
         let rows = set.strayed.iter().map(|c| (c.rect.y, c.rect.bottom()));
         assert_eq!(rows.collect::<Vec<_>>(), [(200.0, 220.0)]);
+
+        // Once it is out of view, nobody knows how far the others went.
+        drift.add_gone(&read, &Rect::new(0.0, 100.0, 120.0, 1.0));
+        assert!(drift.applied(&read).y < WINDOW.y);
+        assert_eq!((drift.down, drift.left, drift.right), (40.0, 0.0, 0.0));
     }
 
     #[test]

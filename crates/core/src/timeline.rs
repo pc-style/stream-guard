@@ -83,6 +83,8 @@ struct Entry {
     windows: Vec<SeenWindow>,
     covers: Vec<Cover>,
     out_of_view: Vec<Cover>,
+    /// Where the covers may have gone after this reading, until the next one.
+    strayed: Vec<Cover>,
     /// How far each cover moved since the reading before. Zero when that is only a guess.
     shifts: Vec<Shift>,
     /// Everywhere the covers of this reading and the one before may have been between the two.
@@ -112,7 +114,8 @@ impl Timeline {
             shifts: vec![Shift::default(); covers.len()],
             covers,
             out_of_view: set.out_of_view,
-            paths: set.strayed,
+            paths: set.strayed.clone(),
+            strayed: set.strayed,
             arrivals: Vec::new(),
             unsure: Vec::new(),
         };
@@ -150,7 +153,10 @@ impl Timeline {
         };
         let settled = first_from(captured + PLACES_BEHIND);
 
-        let mut covers = self.readings[before].covers.clone();
+        let Entry {
+            covers, strayed, ..
+        } = &self.readings[before];
+        let mut covers = [covers.as_slice(), strayed].concat();
         let last = settled.unwrap_or(self.readings.len() - 1);
         if settled.is_none() {
             // A secret may have moved without any reading knowing. One that is missing from the
@@ -1719,7 +1725,7 @@ mod tests {
     fn where_a_secret_strayed_during_a_reading_is_covered() {
         let zero = Instant::now();
         let mut timeline = Timeline::new();
-        for started in [0, 1000, 2000] {
+        for started in [0, 1000, 2000, 3000] {
             let strayed = secret(1, 50.0, 200.0);
             timeline.push(CoverSet {
                 started: zero + ms(started),
@@ -1738,7 +1744,11 @@ mod tests {
                 secret(1, 50.0, 200.0).rect,
             )
         };
-        assert_eq!([1000, 1100, 1300].map(is_covered), [true, true, false]);
+        // The next reading starts at 2000, and counts alone for frames after 2200.
+        assert_eq!(
+            [1000, 1300, 1900, 2300].map(is_covered),
+            [true, true, true, false]
+        );
     }
 
     /// The first letters that look like a secret turn up as suddenly as a message that slides in.

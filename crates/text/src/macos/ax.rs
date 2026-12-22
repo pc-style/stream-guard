@@ -357,10 +357,11 @@ impl Values {
     }
 
     /// Where something without any width or height is. Browsers say that of what is out of view.
-    pub(super) fn nowhere(&self, position: usize, size: usize) -> Option<(f64, f64)> {
+    pub(super) fn nowhere(&self, position: usize, size: usize) -> Option<Rect> {
         let at = unpack(self.0.get(position)?, AXValueType::CGPoint, CGPoint::ZERO)?;
         let size = unpack(self.0.get(size)?, AXValueType::CGSize, CGSize::ZERO)?;
-        (size.width == 0.0 || size.height == 0.0).then_some((at.x, at.y))
+        let is_nowhere = size.width == 0.0 || size.height == 0.0;
+        is_nowhere.then(|| Rect::new(at.x, at.y, size.width, size.height))
     }
 
     pub(super) fn strings(&self, index: usize) -> Vec<String> {

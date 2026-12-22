@@ -39,8 +39,8 @@ pub(super) struct Piece {
     pub(super) shift: f64,
     /// Set when Chromium shows it in a page, because it can be wrong about where that is.
     pub(super) page: Option<Page>,
-    /// Where else the element was since it was read.
-    pub(super) trail: Vec<Rect>,
+    /// Where else the element was since it was read, and whether it was in view there.
+    pub(super) trail: Vec<(Rect, bool)>,
 }
 
 impl Piece {
@@ -101,7 +101,7 @@ impl Piece {
         };
         let now = Now::of(&self.element, page, whole, limits);
         if matches!(now, Now::Moved | Now::Away) {
-            self.trail.push(*whole);
+            self.trail.push((*whole, now == Now::Moved));
         }
         if let (Now::Moved, Some(shown)) = (&now, whole.intersection(&page.frame)) {
             self.frame = shown;

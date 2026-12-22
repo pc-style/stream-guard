@@ -344,10 +344,14 @@ impl Checks {
                 tries += 1;
                 let follow = || {
                     let now = Now::of(control, page, &mut frame, limits);
-                    if matches!(now, Now::Moved | Now::Away) {
-                        piece.follow(limits);
+                    if !matches!(now, Now::Moved | Now::Away) {
+                        return now;
                     }
-                    now
+                    // The text has to go along, or it can be anywhere.
+                    match piece.follow(limits) {
+                        Now::Moved | Now::Away => now,
+                        Now::Same | Now::Unknown => Now::Unknown,
+                    }
                 };
                 match notices(page, point, tries, limits, follow) {
                     Now::Moved => {}
@@ -447,6 +451,7 @@ pub(super) enum Check {
 }
 
 /// Where Chromium has something now, compared with before.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Now {
     Same,
     Moved,
@@ -462,8 +467,7 @@ impl Now {
         let Ok(look) = Look::at(element, limits) else {
             return Self::Unknown;
         };
-        let nowhere = look.nowhere.map(|(x, y)| Rect::new(x, y, 0.0, 0.0));
-        let Some(now) = look.frame.or(nowhere) else {
+        let Some(now) = look.frame.or(look.nowhere) else {
             return Self::Unknown;
         };
         let before = mem::replace(frame, now);
@@ -591,7 +595,7 @@ struct Look {
     is_control: bool,
     frame: Option<Rect>,
     /// Where it is when it has no width or height there.
-    nowhere: Option<(f64, f64)>,
+    nowhere: Option<Rect>,
     parent: Option<Element>,
 }
 
