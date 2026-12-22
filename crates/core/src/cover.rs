@@ -13,6 +13,8 @@ pub struct Cover {
     /// The same for the same secret in the same window across readings, so its cover can follow
     /// it. A keyed hash, so the secret can't be recovered from it.
     pub key: u64,
+    /// The element that shows the secret, as [`Run::element`](crate::Run::element).
+    pub element: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +34,9 @@ pub struct CoverSet {
     /// The secrets that don't show, because they are scrolled away or behind another window. Their
     /// windows are covered when a frame can't wait for a reading that would know if they do by then.
     pub out_of_view: Vec<Cover>,
+    /// The covers of this reading and the one before for secrets that someone typed or deleted in
+    /// between. The text around them stayed where it was, so these didn't come from anywhere else.
+    pub edited: Vec<Cover>,
 }
 
 /// A window that was open when a frame was checked.

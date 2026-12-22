@@ -152,6 +152,7 @@ mod tests {
             app: "Example".into(),
             window: 0,
             key: 0,
+            element: None,
         }
     }
 

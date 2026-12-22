@@ -17,7 +17,7 @@ use pii_guard_core::Rect;
 
 use super::{
     ax::{Element, Limits, Names, Stop},
-    piece::Piece,
+    piece::{Piece, SPECK},
     turns::Turns,
 };
 
@@ -42,6 +42,13 @@ const ANSWER: Duration = Duration::from_millis(3);
 
 /// How long to wait for the text's own answer.
 const PATIENCE: Duration = Duration::from_millis(25);
+
+/// How often to check a point again at the place where the text has moved meanwhile. A page that
+/// scrolls moves on with every picture, and a check can take a good part of the time between two.
+const TRIES: usize = 6;
+
+/// How long to wait until Chromium knows that the page has scrolled.
+const NOTICES: Duration = Duration::from_millis(8);
 
 /// How far from its edge a button or field shows itself, in points.
 const EDGE: f64 = 3.0;
@@ -132,11 +139,23 @@ pub(super) struct Front<'a> {
     pub(super) all: &'a [Rect],
     /// Those of the same app. It can't say what is at a point that one of them hides.
     pub(super) own: &'a [Rect],
+    /// The same, but something may shine through these, or the mouse may go through them.
+    pub(super) floating: &'a [Rect],
+    /// The window that the page is in.
+    pub(super) window: u32,
 }
 
 impl Front<'_> {
-    fn lets_ask(&self, point: Point) -> bool {
-        !self.own.iter().any(|window| holds(window, point))
+    fn lets_ask(&self, page: &Page, point: Point, limits: Limits) -> bool {
+        if self.own.iter().any(|window| holds(window, point)) {
+            return false;
+        }
+        if !self.floating.iter().any(|window| holds(window, point)) {
+            return true;
+        }
+        let found = at(page, point, limits).ok().flatten();
+        let window = found.and_then(|found| found.window_id(limits).ok().flatten());
+        window == Some(self.window)
     }
 }
 
@@ -163,18 +182,20 @@ impl Checks {
     pub(super) fn confirm_hidden(
         &mut self,
         page: &Page,
-        piece: &Piece,
+        piece: &mut Piece,
         front: Front,
         limits: Limits,
-    ) -> bool {
+    ) -> Check {
         if self.hidden.can_wait(&piece.element, Instant::now()) {
-            return true;
+            return Check::There;
         }
         self.confirmed.remove(&piece.element);
-        let is_there = self.confirm(page, piece, &[piece.frame], front, limits);
+        let places = [piece.frame];
+        let check = self.confirm(page, piece, &places, front, limits);
+        let is_there = check == Check::There;
         self.hidden
             .note(piece.element.clone(), is_there, Instant::now());
-        is_there
+        check
     }
 
     fn is_confirmed(&self, element: &Element, place: &Rect, front: Front) -> bool {
@@ -204,60 +225,84 @@ impl Checks {
     }
 
     /// Whether the page itself says that a piece is where Chromium does. `places` is where the part
-    /// that matters was located.
+    /// that matters was located. When the page scrolls meanwhile, the piece moves along.
     pub(super) fn confirm(
         &mut self,
         page: &Page,
-        piece: &Piece,
+        piece: &mut Piece,
         places: &[Rect],
         front: Front,
         limits: Limits,
-    ) -> bool {
+    ) -> Check {
         // Text without a place of its own is covered with everything around it.
         if piece.whole.is_none() || self.is_confirmed(&piece.element, &piece.frame, front) {
-            return true;
+            return Check::There;
         }
-        let shows = |point: &Point| {
-            holds(&page.frame, *point) && holds(&piece.frame, *point) && front.lets_ask(*point)
-        };
-        let mut is_whole = true;
-        let points: Vec<Point> = if piece.is_text && !places.is_empty() {
-            // A text that moved by less than its length still shows at one of its ends, but not at
-            // the other. Where an end is out of view, that of the part has to do.
-            let (first, last) = piece.ends(limits);
-            let mut end = |of_text: Option<Rect>, of_part: Option<&Rect>, part: f64| {
-                let point = of_text.map(|rect| part_of(&rect, part)).filter(shows);
-                is_whole &= point.is_some();
-                point.or_else(|| of_part.map(|rect| part_of(rect, part)).filter(shows))
-            };
-            let ends = [
-                end(first, places.first(), 0.25),
-                end(last, places.last(), 0.75),
-            ];
-            ends.into_iter().flatten().collect()
-        } else {
-            sides(&piece.frame).into_iter().filter(shows).collect()
-        };
-        let mut is_there = false;
-        for point in points {
-            let found = self.shown_at(page, &piece.element, point, limits);
-            is_there = match found.ok().flatten() {
-                Some(Shown::Itself) => true,
-                // Then the text is where the control has it, so the place of that is what counts.
-                Some(Shown::Control(control)) => {
-                    is_there = self.confirms_control(page, &control, front, limits) == Ok(true);
-                    break;
+        let is_text = piece.is_text && !places.is_empty();
+        let corner = (piece.frame.x, piece.frame.y);
+        let (mut is_there, mut is_whole) = (false, true);
+        for side in 0..if is_text { 2 } else { 4 } {
+            let mut tries = 0;
+            loop {
+                let shows = |point: &Point| {
+                    holds(&page.frame, *point)
+                        && holds(&piece.frame, *point)
+                        && front.lets_ask(page, *point, limits)
+                };
+                let point = if is_text {
+                    // A text that moved by less than its length still shows at one of its ends, but
+                    // not at the other. Where an end is out of view, that of the part has to do.
+                    let part = if side == 0 { 0.25 } else { 0.75 };
+                    let point = piece.end(side == 1, limits).map(|end| part_of(&end, part));
+                    let point = point.filter(shows);
+                    is_whole &= point.is_some();
+                    let of_part = if side == 0 {
+                        places.first()
+                    } else {
+                        places.last()
+                    };
+                    let moved = (piece.frame.x - corner.0, piece.frame.y - corner.1);
+                    let of_part = of_part.map(|end| part_of(&end.moved(moved.0, moved.1), part));
+                    point.or_else(|| of_part.filter(shows))
+                } else {
+                    Some(sides(&piece.frame)[side]).filter(shows)
+                };
+                let Some(point) = point else { break };
+                match self.shown_at(page, &piece.element, point, limits) {
+                    Ok(Some(Shown::Itself)) => {
+                        is_there = true;
+                        break;
+                    }
+                    // Then the text is where the control has it, so the place of that is what
+                    // counts.
+                    Ok(Some(Shown::Control(control))) => {
+                        let check = self.confirms_control(page, &control, front, limits);
+                        let check = check.unwrap_or(Check::Lost);
+                        if check == Check::There && is_whole {
+                            self.remember(page, &piece.element, piece.frame, front);
+                        }
+                        return check;
+                    }
+                    _ => {}
                 }
-                None => false,
-            };
-            if !is_there {
-                break;
+                tries += 1;
+                match notices(page, point, tries, limits, || piece.follow(limits)) {
+                    Now::Moved => {}
+                    Now::Away => return Check::Away,
+                    Now::Same => return Check::Lost,
+                }
             }
         }
         if is_there && is_whole {
             self.remember(page, &piece.element, piece.frame, front);
         }
-        is_there
+        // Behind such a window the page can't say anything about it, so Chromium has to be right.
+        let is_behind = || front.floating.iter().any(|w| w.holds(&piece.frame));
+        if is_there || is_behind() {
+            Check::There
+        } else {
+            Check::Lost
+        }
     }
 
     /// Whether a link or button is where Chromium says.
@@ -267,26 +312,40 @@ impl Checks {
         control: &Element,
         front: Front,
         limits: Limits,
-    ) -> Result<bool, Stop> {
-        let Some(frame) = Look::at(control, limits)?.frame else {
-            return Ok(false);
+    ) -> Result<Check, Stop> {
+        let Some(mut frame) = Look::at(control, limits)?.frame else {
+            return Ok(Check::Lost);
         };
         if self.is_confirmed(control, &frame, front) {
-            return Ok(true);
+            return Ok(Check::There);
         }
-        let mut points = sides(&frame).to_vec();
-        points.retain(|&point| holds(&page.frame, point) && front.lets_ask(point));
-        for &point in &points {
-            let found = self.shown_at(page, control, point, limits)?;
-            if !matches!(found, Some(Shown::Itself)) {
-                return Ok(false);
+        let mut is_there = false;
+        for side in 0..4 {
+            let mut tries = 0;
+            loop {
+                let point = sides(&frame)[side];
+                if !holds(&page.frame, point) || !front.lets_ask(page, point, limits) {
+                    break;
+                }
+                let found = self.shown_at(page, control, point, limits)?;
+                if matches!(found, Some(Shown::Itself)) {
+                    is_there = true;
+                    break;
+                }
+                tries += 1;
+                let follow = || Now::of(control, page, &mut frame, limits);
+                match notices(page, point, tries, limits, follow) {
+                    Now::Moved => {}
+                    Now::Away => return Ok(Check::Away),
+                    Now::Same => return Ok(Check::Lost),
+                }
             }
         }
-        if points.is_empty() {
-            return Ok(false);
+        if !is_there {
+            return Ok(Check::Lost);
         }
         self.remember(page, control, frame, front);
-        Ok(true)
+        Ok(Check::There)
     }
 
     /// What the page itself says about a point inside of an element. `None` when that is neither
@@ -359,6 +418,68 @@ impl Checks {
             return Ok(Some(behind));
         }
         Ok(None)
+    }
+}
+
+/// What came out of checking a place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Check {
+    There,
+    /// It was there, and has scrolled out of view since it was read.
+    Away,
+    /// It may be anywhere in the window.
+    Lost,
+}
+
+/// Where Chromium has something now, compared with before.
+pub(super) enum Now {
+    Same,
+    Moved,
+    /// Out of view.
+    Away,
+}
+
+impl Now {
+    /// Looks where an element is now, and changes `frame` to that while it is in view.
+    pub(super) fn of(element: &Element, page: &Page, frame: &mut Rect, limits: Limits) -> Self {
+        let Ok(look) = Look::at(element, limits) else {
+            return Self::Same;
+        };
+        let shown = look.frame.and_then(|now| now.intersection(&page.frame));
+        match look
+            .frame
+            .filter(|_| shown.is_some_and(|s| s.w > SPECK && s.h > SPECK))
+        {
+            None => Self::Away,
+            Some(now) if now == *frame => Self::Same,
+            Some(now) => {
+                *frame = now;
+                Self::Moved
+            }
+        }
+    }
+}
+
+/// Waits until Chromium has another place for something that wasn't at `point`. `follow` looks for
+/// it. When the page has scrolled, it says so with its next answers.
+fn notices(
+    page: &Page,
+    point: Point,
+    tries: usize,
+    limits: Limits,
+    mut follow: impl FnMut() -> Now,
+) -> Now {
+    if tries == TRIES {
+        return Now::Same;
+    }
+    let started = Instant::now();
+    loop {
+        let now = follow();
+        let is_over = started.elapsed() >= NOTICES;
+        if !matches!(now, Now::Same) || is_over || at(page, point, limits).is_err() {
+            return now;
+        }
+        thread::sleep(ANSWER / 6);
     }
 }
 

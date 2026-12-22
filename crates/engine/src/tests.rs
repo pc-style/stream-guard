@@ -261,6 +261,7 @@ impl Rig {
             frame: Rect::new(10.0, 10.0, text.len() as f64 * CHARACTER, 10.0),
             password: false,
             label: None,
+            element: None,
         };
         self.answer(time, DESKTOP, Content::Text(vec![run]));
         self.wait_until_asked();
@@ -394,6 +395,7 @@ fn a_reading_that_is_only_just_late_enough_does_not_check_a_frame() {
             windows: Vec::new(),
             covers: Vec::new(),
             out_of_view: Vec::new(),
+            edited: Vec::new(),
         });
         rig.read(time, HARMLESS);
     }

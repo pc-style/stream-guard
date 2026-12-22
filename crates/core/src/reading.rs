@@ -87,6 +87,9 @@ pub struct Run {
     pub password: bool,
     /// What the app calls this field, such as "API key".
     pub label: Option<String>,
+    /// A number that the element had in the reading before as well, and no other element. `None`
+    /// when the reader can't tell.
+    pub element: Option<u64>,
 }
 
 /// Leaves out the text, so a stray debug log can't leak a secret.

@@ -2,6 +2,12 @@
 
 Notable changes are documented here.
 
+## Unreleased
+
+- Much less is covered while you scroll. Before, the whole window often turned grey, above all on a Mac.
+- While you type or delete a secret, only its letters are covered. Before, the first letters covered a full row and column of the window.
+- On a Mac, a small browser window in front of a larger one no longer covers all of the larger one.
+
 ## 2.0.2
 
 - The app's icon matches the website and is easier to see at small sizes.

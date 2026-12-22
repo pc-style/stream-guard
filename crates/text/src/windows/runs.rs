@@ -652,6 +652,7 @@ mod tests {
             frame,
             password: false,
             label: label.map(str::to_owned),
+            element: None,
         };
         let now = Instant::now();
         let reading = Reading {

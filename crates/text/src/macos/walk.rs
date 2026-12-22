@@ -7,7 +7,7 @@ use pii_guard_core::Rect;
 use super::{
     ax::{self, Element, Limits, Names, Stop, Values},
     page,
-    piece::Piece,
+    piece::{Piece, SPECK},
     screen::Window,
     text::{Origin, contains, hides, repeats, utf16_part},
 };
@@ -67,10 +67,6 @@ const LARGE: usize = 64 * 1024;
 /// How much text around the visible part to read as well, in UTF-16 units. A private key that is
 /// half scrolled away can only be recognised with its first line.
 const CONTEXT: usize = 4000;
-
-/// Smaller parts of a page show no text. Chrome shrinks what is scrolled out of view to a pixel at
-/// the edge, and pages hide text for screen readers in such a box.
-const SPECK: f64 = 2.0;
 
 /// A canvas can show text that nobody describes. Together they make the window unreadable from this
 /// share of the page on, or from this many square points. That is a drawn document or a table, while

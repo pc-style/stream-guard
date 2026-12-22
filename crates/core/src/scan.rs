@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, hash_map::RandomState},
     hash::BuildHasher,
-    iter,
+    iter, mem,
     ops::Range,
 };
 
@@ -48,9 +48,18 @@ pub struct Scanner {
 /// text is kept.
 #[derive(Default)]
 struct Typing {
-    lines: HashSet<u64>,
+    /// Several can say the same.
+    lines: HashMap<u64, Vec<Line>>,
+    /// What a line with a secret says after its last letters are deleted, and the line itself.
+    shortened: HashMap<u64, u64>,
     /// The places where someone is typing what may become a secret.
     unfinished: HashSet<u64>,
+}
+
+struct Line {
+    /// The corner of the run it is in.
+    at: (f64, f64),
+    covers: Vec<Cover>,
 }
 
 impl Scanner {
@@ -68,6 +77,7 @@ impl Scanner {
     ) -> CoverSet {
         let mut covers = Vec::new();
         let mut out_of_view = Vec::new();
+        let mut edited = Vec::new();
         self.typing
             .retain(|id, _| reading.windows.iter().any(|window| window.id == *id));
         for (depth, window) in reading.windows.iter().enumerate() {
@@ -90,6 +100,7 @@ impl Scanner {
                         covered: vec![Vec::new(); runs.len()],
                         covers: &mut covers,
                         out_of_view: &mut out_of_view,
+                        edited: &mut edited,
                     }
                     .scan();
                 }
@@ -101,6 +112,7 @@ impl Scanner {
             windows: seen_windows(reading),
             covers,
             out_of_view,
+            edited,
         }
     }
 
@@ -118,6 +130,7 @@ impl Scanner {
             window: window.id,
             app: window.app.clone(),
             key: self.keys.hash_one((window.id, "window")),
+            element: None,
         }));
     }
 }
@@ -180,10 +193,11 @@ struct WindowScan<'a> {
     rows: Vec<(usize, Rect)>,
     /// The height of the tallest of them.
     tallest: f64,
-    /// The parts of each run that have covers already.
-    covered: Vec<Vec<Range<usize>>>,
+    /// The parts of each run that have covers already, and which of `covers` those are.
+    covered: Vec<Vec<(Range<usize>, Range<usize>)>>,
     covers: &'a mut Vec<Cover>,
     out_of_view: &'a mut Vec<Cover>,
+    edited: &'a mut Vec<Cover>,
 }
 
 impl WindowScan<'_> {
@@ -209,7 +223,8 @@ impl WindowScan<'_> {
     /// until typing goes on in another line. What was typed into a field labelled "Your email" is
     /// one in any case.
     fn find_typed(&mut self) {
-        let mut lines = HashSet::new();
+        let mut hashes = HashSet::new();
+        let mut lines = Vec::new();
         let mut found = Vec::new();
         let mut typed_lines = 0;
         for piece in 0..self.pieces.len() {
@@ -225,12 +240,19 @@ impl WindowScan<'_> {
                     continue;
                 }
                 let hash = self.line_hash(line);
-                let is_new = lines.insert(hash) && !self.typing.lines.contains(&hash);
+                let is_new = hashes.insert(hash) && !self.typing.lines.contains_key(&hash);
+                let mut edited = self.typing.shortened.get(&hash).copied();
+                edited = edited.filter(|_| is_new);
                 if !is_new && self.typing.unfinished.is_empty() {
+                    lines.push((piece, start..start + line.len(), hash, edited));
                     continue;
                 }
                 for (i, cursor) in cursors(line).enumerate() {
                     let before = is_new.then(|| self.before_typing(line, cursor)).flatten();
+                    let before = before.map(|(end, hash)| {
+                        edited.get_or_insert(hash);
+                        end
+                    });
                     // The first one is the end of the line.
                     typed_lines += usize::from(i == 0 && before.is_some());
                     let unfinished = match field {
@@ -254,9 +276,9 @@ impl WindowScan<'_> {
                         found.push((stays, place, piece, Found { range, kind }));
                     }
                 }
+                lines.push((piece, start..start + line.len(), hash, edited));
             }
         }
-        self.typing.lines = lines;
         self.typing.unfinished.clear();
         for (stays, place, piece, Found { range, kind }) in found {
             if stays || typed_lines == 0 {
@@ -264,18 +286,49 @@ impl WindowScan<'_> {
                 self.cover_text(piece, range, kind);
             }
         }
+        self.remember_lines(lines);
+    }
+
+    /// Notes the lines for the next reading, and which covers belong to a line that was edited
+    /// since the last one. Each comes with its piece, its place in that, its hash and the hash that it
+    /// had before.
+    fn remember_lines(&mut self, lines: Vec<(usize, Range<usize>, u64, Option<u64>)>) {
+        let before = mem::take(&mut self.typing.lines);
+        self.typing.shortened.clear();
+        for (piece, range, hash, edited) in lines {
+            let Piece { run, .. } = self.pieces[piece];
+            let Rect { x, y, .. } = self.runs[run].frame;
+            let covered = self.covered[run].iter();
+            let covered =
+                covered.filter(|(part, _)| part.start < range.end && range.start < part.end);
+            let covers = covered.flat_map(|(_, covers)| &self.covers[covers.clone()]);
+            let covers: Vec<Cover> = covers.cloned().collect();
+            let same = edited.and_then(|hash| before.get(&hash));
+            let is_here = |old: &&Line| (old.at.0 - x).abs() <= 1.0 && (old.at.1 - y).abs() <= 1.0;
+            if let Some(old) = same.and_then(|same| same.iter().find(is_here)) {
+                self.edited
+                    .extend(old.covers.iter().chain(&covers).cloned());
+            }
+            if !covers.is_empty() {
+                let line = &self.runs[run].text[range];
+                let ends = cursors(line).flat_map(|cursor| shorter(line, cursor));
+                let shortened = ends.map(|line| (self.line_hash(&line), hash));
+                let shortened: Vec<_> = shortened.collect();
+                self.typing.shortened.extend(shortened);
+            }
+            let line = Line { at: (x, y), covers };
+            self.typing.lines.entry(hash).or_default().push(line);
+        }
     }
 
     /// How much of the line in front of the cursor was there in the reading before, when the line
-    /// was typed on at the cursor since then.
-    fn before_typing(&self, line: &str, cursor: usize) -> Option<usize> {
-        let (typed, rest) = line.split_at(cursor);
-        let ends = typed.char_indices().rev().map(|(end, _)| end);
-        let mut ends = ends.take(MOST_TYPED).filter(|end| *end > 0);
-        ends.find(|&end| {
-            let before = [&typed[..end], rest].concat();
-            self.typing.lines.contains(&self.line_hash(&before))
-        })
+    /// was typed on at the cursor since then. Also gives the hash of that line.
+    fn before_typing(&self, line: &str, cursor: usize) -> Option<(usize, u64)> {
+        let mut before = shorter(line, cursor).map(|before| {
+            let end = cursor - (line.len() - before.len());
+            (end, self.line_hash(&before))
+        });
+        before.find(|(_, hash)| self.typing.lines.contains_key(hash))
     }
 
     fn line_hash(&self, line: &str) -> u64 {
@@ -501,7 +554,7 @@ impl WindowScan<'_> {
 
     fn is_covered(&self, run: usize, range: &Range<usize>) -> bool {
         let mut covered = self.covered[run].iter();
-        covered.any(|c| c.start <= range.start && c.end >= range.end)
+        covered.any(|(c, _)| c.start <= range.start && c.end >= range.end)
     }
 
     fn cover_parts(&mut self, kind: Kind, secret: &str, parts: Vec<Part>) {
@@ -573,12 +626,14 @@ impl WindowScan<'_> {
             window: self.window.id,
             app: self.window.app.clone(),
             key,
+            element: self.runs[run].element,
         };
         if rects.is_empty() {
             self.out_of_view.push(cover(element));
         }
+        let first = self.covers.len();
         self.covers.extend(rects.into_iter().map(cover));
-        self.covered[run].push(range);
+        self.covered[run].push((range, first..self.covers.len()));
     }
 
     /// Covers the value next to a name such as "Password", when `cell` is or holds one.
@@ -890,6 +945,15 @@ fn cursors(line: &str) -> impl Iterator<Item = usize> {
     iter::once(end).chain(ends.filter(move |&at| at != end))
 }
 
+/// The line without the last letters in front of the cursor: one less, then two less and so on. Some
+/// of it always stays.
+fn shorter(line: &str, cursor: usize) -> impl Iterator<Item = String> {
+    let (typed, rest) = line.split_at(cursor);
+    let ends = typed.char_indices().rev().map(|(end, _)| end);
+    let ends = ends.take(MOST_TYPED).filter(|end| *end > 0);
+    ends.map(move |end| [&typed[..end], rest].concat())
+}
+
 /// The kind of personal text that a field is for, such as "Your email address". Fields that have
 /// more to do with something else, such as "Email subject", have other words in their label.
 fn personal_label(label: &str) -> Option<Kind> {
@@ -1053,6 +1117,7 @@ mod tests {
                 frame,
                 password: false,
                 label: None,
+                element: None,
             });
             self
         }
@@ -1740,6 +1805,46 @@ mod tests {
         let mut later = typed();
         later.push(screen("ssh deploy@host", "$ l"));
         assert_eq!(last_covers(later), []);
+    }
+
+    #[test]
+    fn tells_which_secrets_were_edited_in_their_place() {
+        // The covers of both readings, and those that count as edited.
+        let scan = |before: Screen, after: Screen| {
+            let mut scanner = Scanner::new();
+            let mut scan = |screen: Screen| screen.set(&mut scanner, 1, WINDOW, &Kind::ALL);
+            let (before, after) = (scan(before), scan(after));
+            assert_eq!(before.edited, []);
+            ([before.covers, after.covers].concat(), after.edited)
+        };
+        let line = |y: f64, text: &str| Screen::default().text(0.0, y, text);
+        for (before, after, count) in [
+            ("Call +48 60", "Call +48 601", 1),
+            ("To ada@example.com", "To ada@example.comp", 2),
+            ("To ada@example.com", "To ada@example.co", 2),
+            ("To ada@example.com", "To ada", 1),
+            ("To ada@example.com now", "To ada@ now", 1),
+        ] {
+            let (covers, edited) = scan(line(0.0, before), line(0.0, after));
+            assert_eq!(covers.len(), count, "{after}");
+            assert_eq!(edited, covers, "{after}");
+        }
+        for (before, after) in [
+            // Moved as well.
+            (line(0.0, "Call +48 60"), line(40.0, "Call +48 601")),
+            (line(0.0, "To ada@example.com"), line(40.0, "To ada")),
+            // Nobody typed these.
+            (line(0.0, ""), line(0.0, "To ada@example.com")),
+            (line(0.0, "To ada@example.com"), line(0.0, "Sent")),
+            (
+                line(0.0, "To ada@example.com"),
+                line(0.0, "To ada@example.com"),
+            ),
+        ] {
+            let (covers, edited) = scan(before, after);
+            assert!(!covers.is_empty());
+            assert_eq!(edited, []);
+        }
     }
 
     #[test]

@@ -116,7 +116,7 @@ impl Timeline {
         };
         // The first reading has nothing to be compared with, and no frame before it is checked.
         if let Some(before) = self.readings.back() {
-            entry.compare(before);
+            entry.compare(before, &set.edited);
         }
         for turn in self.follow(&entry) {
             // It may have turned at any time since it was first seen where it turned.
@@ -271,13 +271,13 @@ impl Timeline {
         let mut turns = Vec::new();
         for (window, covers) in windows {
             let frame = frame_of(&now.windows, window);
-            let new = Track::new(covers, frame, now.started);
+            let new = Track::new(covers, frame, now.started, now.finished);
             match self.tracks.entry(window) {
                 Vacant(entry) => {
                     entry.insert(new);
                 }
                 Occupied(mut entry) => {
-                    turns.extend(entry.get_mut().follow(new, now.finished));
+                    turns.extend(entry.get_mut().follow(new));
                 }
             }
         }
@@ -299,8 +299,9 @@ impl Timeline {
 }
 
 impl Entry {
-    /// Works out how the covers of `before` turned into the covers of this reading.
-    fn compare(&mut self, before: &Entry) {
+    /// Works out how the covers of `before` turned into the covers of this reading. Those that are
+    /// in `edited` turned up or vanished in their place.
+    fn compare(&mut self, before: &Entry, edited: &[Cover]) {
         let steps = pair(&before.covers, &self.covers);
         let scrolls = scrolls(&steps, &self.covers);
         let room = |cover: &Cover| {
@@ -350,6 +351,7 @@ impl Entry {
                     if is_window(cover)
                         || step.shift.is_still()
                         || step.agreed
+                        || step.same_element
                         || (step.only_copy && overlaps)
                     {
                         // Also for a jump across the screen: a smooth scroll or a dragged window
@@ -366,8 +368,11 @@ impl Entry {
                 None => {
                     let came_from = scrolls.get(&cover.window).map(|scroll| scroll.back());
                     let dragged = dragged(cover).back();
-                    let paths =
-                        unseen_paths(cover, &gone, came_from, moved(cover), dragged, room(cover));
+                    let paths = if edited.contains(cover) {
+                        vec![cover.rect.hull(&dragged.applied(&cover.rect))]
+                    } else {
+                        unseen_paths(cover, &gone, came_from, moved(cover), dragged, room(cover))
+                    };
                     (paths, true)
                 }
             };
@@ -381,14 +386,12 @@ impl Entry {
         }
         for cover in gone {
             let went_to = scrolls.get(&cover.window).copied();
-            let paths = unseen_paths(
-                cover,
-                &new,
-                went_to,
-                moved(cover),
-                dragged(cover),
-                room(cover),
-            );
+            let dragged = dragged(cover);
+            let paths = if edited.contains(cover) {
+                vec![cover.rect.hull(&dragged.applied(&cover.rect))]
+            } else {
+                unseen_paths(cover, &new, went_to, moved(cover), dragged, room(cover))
+            };
             self.paths.extend(paths.into_iter().map(|rect| Cover {
                 rect,
                 ..cover.clone()
@@ -451,23 +454,29 @@ struct Track {
     unseen: Instant,
     seen: Instant,
     followed: Instant,
+    /// When the last two of these finished. A reading can start with an older answer of another
+    /// app, so two of them can start together although these covers were read one after the other.
+    seen_until: Instant,
+    followed_until: Instant,
 }
 
 impl Track {
-    fn new(covers: Vec<Cover>, frame: Option<Rect>, now: Instant) -> Self {
+    fn new(covers: Vec<Cover>, frame: Option<Rect>, started: Instant, finished: Instant) -> Self {
         Self {
             covers,
             frame,
             motion: None,
             replaced_all: false,
-            unseen: now,
-            seen: now,
-            followed: now,
+            unseen: started,
+            seen: started,
+            followed: started,
+            seen_until: finished,
+            followed_until: finished,
         }
     }
 
-    /// Goes on to `new`, from a reading that ended at `finished`.
-    fn follow(&mut self, mut new: Track, finished: Instant) -> Option<Turn> {
+    /// Goes on to `new`, from the next reading.
+    fn follow(&mut self, mut new: Track) -> Option<Turn> {
         let steps = pair(&self.covers, &new.covers);
         let trusted = steps.iter().flatten().filter(|s| s.agreed || s.only_copy);
         let shift = trusted
@@ -480,21 +489,22 @@ impl Track {
         };
         if shift.is_still() {
             self.followed = new.seen;
+            self.followed_until = new.seen_until;
             return None;
         }
 
         // In one place for longer than places are late, so it had come to rest.
         let rested = self.followed - self.seen > PLACES_BEHIND;
         let last = self.motion.filter(|_| !rested);
-        let (unseen, seen) = match last {
-            Some(_) => (self.unseen, self.seen),
-            None => (self.followed, self.followed),
+        let (unseen, seen, seen_until) = match last {
+            Some(_) => (self.unseen, self.seen, self.seen_until),
+            None => (self.followed, self.followed, self.followed_until),
         };
         let motion = Motion {
             shift,
-            speed: shift.over(new.seen - seen),
+            speed: shift.over(new.seen_until.saturating_duration_since(seen_until)),
             speed_before: last.map_or(Shift::default(), |last| last.speed),
-            longest: finished - unseen,
+            longest: new.seen_until - unseen,
         };
         let reach = match last {
             Some(last) => Reach::Further(motion.past_turn(&last)),
@@ -644,7 +654,10 @@ struct Step {
     votes: usize,
     /// Whether most of them did, and no other movement explains as much.
     agreed: bool,
-    /// Whether both readings saw this secret once, so there is nothing to mix it up with.
+    /// Whether both readings saw this secret once in the same element, so this is where it went.
+    same_element: bool,
+    /// The same, or both saw it once in all of the window. Then there is nothing to mix it up with,
+    /// but it can be a new copy in place of the old one.
     only_copy: bool,
 }
 
@@ -669,6 +682,17 @@ fn pair(old: &[Cover], new: &[Cover]) -> Vec<Option<Step>> {
         *new_total.entry(cover.window).or_default() += 1;
     }
 
+    let in_elements = |covers: &[Cover]| {
+        let mut copies: HashMap<(u64, u64), usize> = HashMap::new();
+        for cover in covers.iter().filter(|c| c.rect.is_usable()) {
+            if let Some(element) = cover.element {
+                *copies.entry((cover.key, element)).or_default() += 1;
+            }
+        }
+        copies
+    };
+    let (old_in_elements, new_in_elements) = (in_elements(old), in_elements(new));
+
     let mut steps = Vec::new();
     let mut votes: HashMap<(u64, i64, i64), usize> = HashMap::new();
     let whole = |shift: Shift| (shift.0.round() as i32 as i64, shift.1.round() as i32 as i64);
@@ -680,13 +704,19 @@ fn pair(old: &[Cover], new: &[Cover]) -> Vec<Option<Step>> {
             let shift = Shift::between(&old[from].rect, &cover.rect);
             let (x, y) = whole(shift);
             *votes.entry((cover.window, x, y)).or_default() += 1;
+            let element = cover.element.filter(|_| old[from].element == cover.element);
+            let same_element = element.is_some_and(|element| {
+                let place = (cover.key, element);
+                old_in_elements[&place] == 1 && new_in_elements[&place] == 1
+            });
             steps.push(Step {
                 from,
                 to,
                 shift,
                 votes: 0,
                 agreed: false,
-                only_copy: copies.len() == 1 && new_copies[&cover.key] == 1,
+                same_element,
+                only_copy: same_element || (copies.len() == 1 && new_copies[&cover.key] == 1),
             });
         }
     }
@@ -707,8 +737,9 @@ fn pair(old: &[Cover], new: &[Cover]) -> Vec<Option<Step>> {
         step.agreed = step.votes >= 2 && total.is_some_and(|total| step.votes * 2 > *total);
     }
     steps.sort_by(|a, b| {
-        b.votes
-            .cmp(&a.votes)
+        b.same_element
+            .cmp(&a.same_element)
+            .then(b.votes.cmp(&a.votes))
             .then(a.shift.length().total_cmp(&b.shift.length()))
     });
     // Evenly spaced copies, as in a table, look the same whether they moved up or down.
@@ -926,6 +957,7 @@ mod tests {
                 windows: windows.to_vec(),
                 covers: covers.to_vec(),
                 out_of_view: Vec::new(),
+                edited: Vec::new(),
             });
         }
         timeline
@@ -989,6 +1021,7 @@ mod tests {
             window: 1,
             app: "Example".into(),
             key,
+            element: None,
         }
     }
 
@@ -999,6 +1032,7 @@ mod tests {
             window: 1,
             app: "Example".into(),
             key,
+            element: None,
         }
     }
 
@@ -1036,6 +1070,7 @@ mod tests {
                 windows: vec![seen(id, cover.rect)],
                 covers: vec![cover],
                 out_of_view: Vec::new(),
+                edited: Vec::new(),
             });
         }
         timeline
@@ -1255,6 +1290,48 @@ mod tests {
         assert_eq!(covers.after(3), [at[4][0].rect]);
     }
 
+    /// The page jumps by more than a line. The address moves with its element, unless it is
+    /// another copy that came into view while the first one left.
+    #[test]
+    fn a_secret_is_followed_with_its_element() {
+        let window = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let shown_by = |element: u64, y: f64| Cover {
+            element: Some(element),
+            ..secret(1, 50.0, y)
+        };
+        let covers = |to: &[Cover]| Slow::inside(window, &[&[shown_by(7, 300.0)], to]).after(0);
+        let path = Rect::new(50.0, 200.0, 100.0, 116.0);
+        let further = Rect::new(50.0, 500.0, 100.0, 16.0);
+
+        assert_eq!(covers(&[shown_by(7, 200.0)]), [path]);
+        assert!(hides(&covers(&[shown_by(8, 200.0)]), further));
+        // An element can show it twice, and then either can be the one from before.
+        let twice = [shown_by(7, 200.0), shown_by(7, 400.0)];
+        assert!(hides(&covers(&twice), further));
+    }
+
+    /// Another app's answer was used again, so these readings start almost together. The page
+    /// went up by 40 in 90 ms and then down by 30, which is no reason to cover all of the window.
+    #[test]
+    fn readings_that_start_together_do_not_make_a_turn_look_faster() {
+        let zero = Instant::now();
+        let at = |y: f64| [secret(1, 50.0, y), secret(2, 50.0, y + 30.0)];
+        let timeline = timeline_with(
+            zero,
+            &[seen(1, Rect::new(0.0, 0.0, 800.0, 600.0))],
+            &[
+                (0, 10, &at(300.0)),
+                (900, 910, &at(300.0)),
+                (901, 1000, &at(260.0)),
+                (902, 1080, &at(290.0)),
+                (1700, 1710, &at(290.0)),
+            ],
+        );
+        let covers = rects(&timeline, zero + ms(950));
+        assert!(hides(&covers, Rect::new(50.0, 250.0, 100.0, 60.0)));
+        assert!(!touches(&covers, Rect::new(50.0, 100.0, 100.0, 16.0)));
+    }
+
     /// Reading for two seconds before scrolling back is no turn: it had come to rest.
     #[test]
     fn what_rested_before_it_turned_went_no_further() {
@@ -1398,6 +1475,7 @@ mod tests {
                     windows: vec![seen(1, Rect::new(x, 0.0, 400.0, 300.0))],
                     covers: covers.into_iter().collect(),
                     out_of_view: Vec::new(),
+                    edited: Vec::new(),
                 });
             }
             Slow(zero, timeline)
@@ -1456,6 +1534,7 @@ mod tests {
                 windows: vec![seen(id, Rect::new(0.0, 0.0, 10.0, 10.0))],
                 covers: Vec::new(),
                 out_of_view: Vec::new(),
+                edited: Vec::new(),
             });
         }
         let at = |time| timeline.windows(zero + ms(time))[0].id;
@@ -1513,6 +1592,7 @@ mod tests {
                     windows: vec![seen(1, window)],
                     covers: Vec::new(),
                     out_of_view: vec![secret(1, 50.0, 100.0)],
+                    edited: Vec::new(),
                 });
             }
             rects(&timeline, zero + ms(1200))
@@ -1607,6 +1687,37 @@ mod tests {
             &covers.after(0),
             Rect::new(0.0, 116.0, 1000.0, 1000.0)
         ));
+    }
+
+    /// The first letters that look like a secret turn up as suddenly as a message that slides in.
+    #[test]
+    fn what_was_typed_or_deleted_is_covered_only_in_its_place() {
+        let window = Rect::new(0.0, 0.0, 800.0, 400.0);
+        let zero = Instant::now();
+        let place = secret(1, 50.0, 100.0);
+        let there = vec![place.clone()];
+        for (before, now) in [(vec![], there.clone()), (there.clone(), vec![])] {
+            let covers = |edited: &[Cover]| {
+                let mut timeline = Timeline::new();
+                for (started, covers, edited) in [
+                    (0, &before, &[][..]),
+                    (1000, &now, edited),
+                    (2000, &now, &[]),
+                ] {
+                    timeline.push(CoverSet {
+                        started: zero + ms(started),
+                        finished: zero + ms(started + 10),
+                        windows: vec![seen(1, window)],
+                        covers: covers.clone(),
+                        out_of_view: Vec::new(),
+                        edited: edited.to_vec(),
+                    });
+                }
+                rects(&timeline, zero + ms(900))
+            };
+            assert_eq!(covers(&there), [place.rect]);
+            assert!(hides(&covers(&[]), Rect::new(50.0, 300.0, 100.0, 16.0)));
+        }
     }
 
     #[test]
