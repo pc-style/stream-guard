@@ -6,12 +6,16 @@ use pii_guard_core::Rect;
 
 use super::{
     ax::{self, Element, Limits},
-    page::Page,
+    page::{Check, Now, Page},
     text::{Origin, contains, hides, lines, utf16_part, utf16_stops},
 };
 
 /// How far a position may be off, in points. Browsers round to whole pixels.
 const SLACK: f64 = 4.0;
+
+/// Smaller parts of a page show no text. Chrome shrinks what is scrolled out of view to a pixel at
+/// the edge, and pages hide text for screen readers in such a box.
+pub(super) const SPECK: f64 = 2.0;
 
 /// A piece of text in a window. Places in the text are counted in UTF-16 units.
 #[derive(Clone)]
@@ -35,6 +39,8 @@ pub(super) struct Piece {
     pub(super) shift: f64,
     /// Set when Chromium shows it in a page, because it can be wrong about where that is.
     pub(super) page: Option<Page>,
+    /// Where else the element was since it was read, and whether it was in view there.
+    pub(super) trail: Vec<(Rect, bool)>,
 }
 
 impl Piece {
@@ -88,24 +94,67 @@ impl Piece {
         Some(rects)
     }
 
-    /// Where the first and the last letter of the whole text sit.
-    pub(super) fn ends(&self, limits: Limits) -> (Option<Rect>, Option<Rect>) {
+    /// Takes over where the element is now, because a page can scroll on after it was read.
+    pub(super) fn follow(&mut self, limits: Limits) -> Now {
+        let (Some(page), Some(whole)) = (&self.page, &mut self.whole) else {
+            return Now::Same;
+        };
+        let now = Now::of(&self.element, page, whole, limits);
+        if matches!(now, Now::Moved | Now::Away) {
+            self.trail.push((*whole, now == Now::Moved));
+        }
+        if let (Now::Moved, Some(shown)) = (&now, whole.intersection(&page.frame)) {
+            self.frame = shown;
+        }
+        now
+    }
+
+    /// The same as [`Self::locate`] for something that moves, but where it was when the element was
+    /// at `from`. `None` also when that isn't clear, and an error when the app doesn't say any more
+    /// where the element is.
+    pub(super) fn locate_at(
+        &mut self,
+        from: &Rect,
+        range: Range<usize>,
+        front: &[Rect],
+        limits: Limits,
+    ) -> Result<Option<Vec<Rect>>, Check> {
+        const TRIES: usize = 3;
+        for _ in 0..TRIES {
+            let places = self.locate(range.clone(), &[], limits);
+            match self.follow(limits) {
+                Now::Same => {}
+                Now::Moved => continue,
+                Now::Away => return Ok(None),
+                Now::Unknown => return Err(Check::Lost),
+            }
+            // It showed when it was read, so without any place this isn't clear either.
+            let places = places.filter(|places| !places.is_empty());
+            let (Some(places), Some(now)) = (places, self.whole) else {
+                return Ok(None);
+            };
+            // Another part of it is out of view, and nothing says how much on which side.
+            if (now.w - from.w).abs() > 1.0 || (now.h - from.h).abs() > 1.0 {
+                return Ok(None);
+            }
+            let back = |place: Rect| place.moved(from.x - now.x, from.y - now.y);
+            let mut places: Vec<Rect> = places.into_iter().map(back).collect();
+            places.retain(|place| !front.iter().any(|window| hides(window, place)));
+            return Ok(Some(places));
+        }
+        Ok(None)
+    }
+
+    /// Where the first letter of the whole text sits, or the last one.
+    pub(super) fn end(&self, last: bool, limits: Limits) -> Option<Rect> {
         // What is at a space around the text can be something else.
         let start = self.text.len() - self.text.trim_start().len();
         let end = self.text.trim_end().len();
-        let Some(stops) = utf16_stops(&self.text, start..end.max(start)) else {
-            return (None, None);
-        };
-        let place = |from: usize, to: usize| {
-            let (from, to) = (self.offset + from, self.offset + to);
-            let rect = self.element.bounds(from, to, limits).ok().flatten();
-            rect.filter(Rect::is_usable)
-        };
-        let last = stops.len() - 1;
-        (
-            place(stops[0], stops[1]),
-            place(stops[last - 1], stops[last]),
-        )
+        let stops = utf16_stops(&self.text, start..end.max(start))?;
+        let from = if last { stops.len() - 2 } else { 0 };
+        let (from, to) = (self.offset + stops[from], self.offset + stops[from + 1]);
+        let rect = self.element.bounds(from, to, limits).ok().flatten();
+        rect.filter(Rect::is_usable)
     }
 
     /// Whether the element, including what is scrolled out of view, reaches as far as `rect`.

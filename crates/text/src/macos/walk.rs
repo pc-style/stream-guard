@@ -7,7 +7,7 @@ use pii_guard_core::Rect;
 use super::{
     ax::{self, Element, Limits, Names, Stop, Values},
     page,
-    piece::Piece,
+    piece::{Piece, SPECK},
     screen::Window,
     text::{Origin, contains, hides, repeats, utf16_part},
 };
@@ -67,10 +67,6 @@ const LARGE: usize = 64 * 1024;
 /// How much text around the visible part to read as well, in UTF-16 units. A private key that is
 /// half scrolled away can only be recognised with its first line.
 const CONTEXT: usize = 4000;
-
-/// Smaller parts of a page show no text. Chrome shrinks what is scrolled out of view to a pixel at
-/// the edge, and pages hide text for screen readers in such a box.
-const SPECK: f64 = 2.0;
 
 /// A canvas can show text that nobody describes. Together they make the window unreadable from this
 /// share of the page on, or from this many square points. That is a drawn document or a table, while
@@ -337,6 +333,7 @@ impl Walk<'_> {
         // In a page, text without a visible place of its own is out of view.
         let hidden = place.page.and_then(|_| values.nowhere(POSITION, SIZE));
         if let Some(corner) = hidden {
+            let corner = (corner.x, corner.y);
             self.found.hidden.push((element.clone(), corner));
         } else if shown.is_some() || frame.is_none() || place.page.is_none() {
             let piece = Piece {
@@ -356,6 +353,7 @@ impl Walk<'_> {
                     app: app.clone(),
                     frame: page.frame,
                 }),
+                trail: Vec::new(),
             };
             self.add_text(piece, role, &values, is_large, &place, !children.is_empty())?;
         }

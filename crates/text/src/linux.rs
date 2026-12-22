@@ -435,6 +435,7 @@ impl Reader {
                     frame,
                     password,
                     label,
+                    element: None,
                 }
             })
             .collect()

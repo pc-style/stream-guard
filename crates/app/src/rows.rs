@@ -179,6 +179,7 @@ mod tests {
             window: 1,
             app: app.into(),
             key,
+            element: None,
         }
     }
 

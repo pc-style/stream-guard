@@ -17,8 +17,25 @@ pub trait TextReader {
     /// Where `range` of a run from the latest reading sits on screen, one rectangle per line. None
     /// at all when it doesn't show, because it is scrolled away or behind another window.
     /// `None` when the app can't say, or when the text changed since it was read. The frame of the
-    /// whole window when the text may be somewhere else than its element.
+    /// whole window when the text may be somewhere else than its element. When the text has moved
+    /// and [`Self::moved`] says so, this is the place where it was read.
     fn locate(&mut self, run: RunId, range: Range<usize>) -> Option<Vec<Rect>>;
+
+    /// What moved after the latest reading, as far as `locate` noticed.
+    fn moved(&self) -> Vec<Moved> {
+        Vec::new()
+    }
+}
+
+/// A text that wasn't where it was read any more when it was located.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moved {
+    /// The [`WindowReading::id`].
+    pub window: u64,
+    pub from: Rect,
+    pub to: Rect,
+    /// Whether it was out of view by then, so it may have gone further than `to`.
+    pub gone: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +104,9 @@ pub struct Run {
     pub password: bool,
     /// What the app calls this field, such as "API key".
     pub label: Option<String>,
+    /// A number that the element had in the reading before as well, and no other element. `None` when
+    /// the reader can't tell, or when `locate` takes the word of the app for where something is.
+    pub element: Option<u64>,
 }
 
 /// Leaves out the text, so a stray debug log can't leak a secret.

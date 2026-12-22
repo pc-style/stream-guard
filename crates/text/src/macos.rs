@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    mem,
     ops::Range,
     process, thread,
     time::{Duration, Instant},
@@ -17,7 +18,7 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFType};
 use objc2_core_graphics::{kCGDockWindowLevel, kCGStatusWindowLevel};
 use objc2_foundation::{NSURL, ns_string};
 use pii_guard_core::{
-    Content, ReadError, ReadRequest, Reading, Rect, Run, RunId, TextReader, Unreadable,
+    Content, Moved, ReadError, ReadRequest, Reading, Rect, Run, RunId, TextReader, Unreadable,
     WindowReading,
 };
 
@@ -44,7 +45,7 @@ use crate::painted::Painted;
 use app::{Answer, App, FORGET, Job};
 use ax::{Element, Limits};
 use changes::Listener;
-use page::{Checks, Front};
+use page::{Check, Checks, Front};
 use piece::Piece;
 use screen::Window;
 use text::hides;
@@ -74,6 +75,8 @@ pub(crate) fn reader() -> Result<Box<dyn TextReader>, ReadError> {
         shown: Vec::new(),
         checks: Checks::default(),
         painted: Painted::default(),
+        elements: HashMap::new(),
+        last_element: 0,
     }))
 }
 
@@ -134,6 +137,9 @@ struct Reader {
     shown: Vec<Shown>,
     checks: Checks,
     painted: Painted,
+    /// The numbers of the elements in the latest reading, and the last one that was given out.
+    elements: HashMap<Element, u64>,
+    last_element: u64,
 }
 
 struct Shown {
@@ -143,8 +149,10 @@ struct Shown {
     /// The windows that hide a part of it, and those of the same app.
     behind: Vec<Rect>,
     behind_own: Vec<Rect>,
+    floating_own: Vec<Rect>,
     /// Whether something in it isn't where its app says. Then nothing else in it is believed.
     lost: bool,
+    moved: Vec<Moved>,
 }
 
 struct Watched {
@@ -194,6 +202,7 @@ impl TextReader for Reader {
 
         self.latest.clear();
         self.shown.clear();
+        let elements = mem::take(&mut self.elements);
         self.checks.start_reading(request.painted.as_deref());
         let mut readings = Vec::with_capacity(windows.len());
         for window in windows {
@@ -204,7 +213,7 @@ impl TextReader for Reader {
                 answer.content
             });
             let content = match content {
-                Ok(pieces) => Content::Text(self.runs(pieces)),
+                Ok(pieces) => Content::Text(self.runs(pieces, &elements)),
                 Err(reason) => Content::Unreadable(reason),
             };
             readings.push(WindowReading {
@@ -223,7 +232,9 @@ impl TextReader for Reader {
                 frame: window.frame,
                 behind: window.behind,
                 behind_own: window.behind_own,
+                floating_own: window.floating_own,
                 lost: false,
+                moved: Vec::new(),
             });
         }
         Ok(Reading {
@@ -245,28 +256,53 @@ impl TextReader for Reader {
         }
         // What is behind the windows of its own app isn't even read.
         let is_hidden = window.behind.iter().any(|front| hides(front, &piece.frame));
-        let places = if is_hidden {
+        let mut places = if is_hidden {
             Some(Vec::new())
         } else {
-            piece.locate(range, &window.behind, limits)
+            piece.locate(range.clone(), &window.behind, limits)
         };
         if let Some(page) = &piece.page {
             let front = Front {
                 all: &window.behind,
                 own: &window.behind_own,
+                floating: &window.floating_own,
+                window: window.id,
             };
-            let is_there = if is_hidden {
-                self.checks.confirm_hidden(page, piece, front, limits)
+            // The page can scroll meanwhile.
+            let mut now = piece.clone();
+            let mut check = if is_hidden {
+                self.checks.confirm_hidden(page, &mut now, front, limits)
             } else {
                 let known = places.as_deref().unwrap_or_default();
-                self.checks.confirm(page, piece, known, front, limits)
+                self.checks.confirm(page, &mut now, known, front, limits)
             };
-            if !is_there {
+            let from = piece.whole.filter(|_| !now.trail.is_empty());
+            if let Some(from) = &from
+                && check != Check::Lost
+                && !is_hidden
+            {
+                // The first answer can be for any place on the way.
+                match now.locate_at(from, range, &window.behind, limits) {
+                    Ok(found) => places = found,
+                    Err(lost) => check = lost,
+                }
+            }
+            if check == Check::Lost {
                 window.lost = true;
                 if let Some(watched) = self.apps.get_mut(&window.pid) {
                     watched.app.lose(window.id);
                 }
                 return Some(vec![window.frame]);
+            }
+            if let Some(from) = from {
+                let id = window.id.into();
+                let moved = now.trail.iter().map(|&(to, in_view)| Moved {
+                    window: id,
+                    from,
+                    to,
+                    gone: !in_view,
+                });
+                window.moved.extend(moved);
             }
         }
         let frame = &window.frame;
@@ -279,6 +315,11 @@ impl TextReader for Reader {
             });
         }
         places
+    }
+
+    fn moved(&self) -> Vec<Moved> {
+        let windows = self.shown.iter();
+        windows.flat_map(|window| &window.moved).copied().collect()
     }
 }
 
@@ -357,17 +398,26 @@ impl Reader {
         })
     }
 
-    fn runs(&mut self, pieces: Vec<Piece>) -> Vec<Run> {
+    /// Numbers the pieces of a window. `elements` holds the numbers from the reading before.
+    fn runs(&mut self, pieces: Vec<Piece>, elements: &HashMap<Element, u64>) -> Vec<Run> {
         let window = self.shown.len();
         pieces
             .into_iter()
             .map(|piece| {
+                let number = self.elements.entry(piece.element.clone());
+                let number = *number.or_insert_with_key(|element| {
+                    elements.get(element).copied().unwrap_or_else(|| {
+                        self.last_element += 1;
+                        self.last_element
+                    })
+                });
                 let run = Run {
                     id: RunId(self.latest.len() as u32),
                     text: piece.text.clone(),
                     frame: piece.frame,
                     password: piece.password,
                     label: piece.label.clone(),
+                    element: Some(number),
                 };
                 self.latest.push((piece, window));
                 run

@@ -35,6 +35,10 @@ pub(super) struct Window {
     pub(super) behind: Vec<Rect>,
     /// Those of the same app. It can only say what is at a point that none of them hides.
     pub(super) behind_own: Vec<Rect>,
+    /// The other windows of the same app in front of this one, except those that say themselves that
+    /// they are see-through. Something may shine through at their round corners, but the app gives
+    /// them as what is at a point, unless they let the mouse through.
+    pub(super) floating_own: Vec<Rect>,
 }
 
 impl Window {
@@ -61,6 +65,7 @@ pub(super) fn windows(display: &Rect, skip_own: bool) -> Option<(Vec<Window>, Ve
     let list = unsafe { &*ptr::from_ref(&*list).cast::<objc2_core_foundation::CFArray<CFType>>() };
     let mut windows: Vec<Window> = Vec::new();
     let mut opaque: Vec<(i32, Rect)> = Vec::new();
+    let mut others: Vec<(i32, Rect)> = Vec::new();
     let mut own: Vec<Rect> = Vec::new();
     for info in list {
         let Some((mut window, alpha)) = parse(&info) else {
@@ -86,12 +91,17 @@ pub(super) fn windows(display: &Rect, skip_own: bool) -> Option<(Vec<Window>, Ve
             continue;
         }
         window.behind = opaque.iter().map(|front| front.1).collect();
-        let own = opaque.iter().filter(|front| front.0 == window.pid);
-        window.behind_own = own.map(|front| front.1).collect();
+        let same_app = |fronts: &[(i32, Rect)]| {
+            let own = fronts.iter().filter(|front| front.0 == window.pid);
+            own.map(|front| front.1).collect()
+        };
+        (window.behind_own, window.floating_own) = (same_app(&opaque), same_app(&others));
         // Only normal windows, because overlays often forget to say that they are see-through.
         window.opaque = window.layer == 0 && alpha >= 1.0 && is_opaque(window.id);
         if window.opaque {
             opaque.push((window.pid, window.frame));
+        } else if alpha >= 1.0 {
+            others.push((window.pid, window.frame));
         }
         windows.push(window);
     }
@@ -128,6 +138,7 @@ fn parse(info: &CFType) -> Option<(Window, f64)> {
         opaque: false,
         behind: Vec::new(),
         behind_own: Vec::new(),
+        floating_own: Vec::new(),
     };
     let alpha = float(info, alpha).unwrap_or(1.0);
     // Apps park windows of one point somewhere to keep them alive.

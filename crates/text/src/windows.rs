@@ -276,6 +276,7 @@ impl Reader {
                 frame: piece.frame,
                 password: piece.password,
                 label: piece.label,
+                element: None,
             }
         });
         let runs: Vec<Run> = runs.collect();

@@ -2,6 +2,12 @@
 
 Notable changes are documented here.
 
+## 2.0.3
+
+- On a Mac, much less is covered while you scroll at a normal speed. Before, the whole window often turned grey. A fast scroll, or one that quickly changes direction, still covers most of it.
+- On a Mac, the first letters of a secret that you type no longer cover a full row and column of the window.
+- On a Mac, a secret behind a small window of your browser no longer covers all of the larger window.
+
 ## 2.0.2
 
 - The app's icon matches the website and is easier to see at small sizes.

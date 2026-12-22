@@ -261,6 +261,7 @@ impl Rig {
             frame: Rect::new(10.0, 10.0, text.len() as f64 * CHARACTER, 10.0),
             password: false,
             label: None,
+            element: None,
         };
         self.answer(time, DESKTOP, Content::Text(vec![run]));
         self.wait_until_asked();
@@ -390,10 +391,13 @@ fn a_reading_that_is_only_just_late_enough_does_not_check_a_frame() {
     for time in [100..200, 1100..1200] {
         timeline.push(CoverSet {
             started: rig.at(time.start),
+            asked: rig.at(time.start),
             finished: rig.at(time.end),
             windows: Vec::new(),
             covers: Vec::new(),
             out_of_view: Vec::new(),
+            edited: Vec::new(),
+            moved: Vec::new(),
         });
         rig.read(time, HARMLESS);
     }

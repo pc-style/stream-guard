@@ -347,7 +347,7 @@ impl App {
         let mut pieces = read.flat_map(|last| &last.pieces);
         let text = pieces.find(|p| p.is_text && p.page.is_some() && p.text.trim().len() > 1);
         text.is_some_and(|text| {
-            let (first, _) = text.ends(limits);
+            let first = text.end(false, limits);
             first.is_some_and(|first| first.w < text.frame.w)
         })
     }

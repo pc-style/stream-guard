@@ -128,7 +128,12 @@ function inView(element, box) {
   return element.contains(document.elementFromPoint(x, y));
 }
 
-const plain = box => [box.x, box.y, box.width, box.height].map(v => Math.round(v * 100) / 100);
+/** The part of a letter that is inside the page. Past its edge, the end of a cover passes for one. */
+function plain({ left, top, right, bottom }) {
+  const [x, y] = [Math.max(left, 0), Math.max(top, 0)];
+  const [width, height] = [Math.min(right, innerWidth) - x, Math.min(bottom, innerHeight) - y];
+  return [x, y, width, height].map(v => Math.round(v * 100) / 100);
+}
 
 // ---------------------------------------------------------------------------------------------
 // The marker: a row of squares that says which report belongs to the picture it appears in, and

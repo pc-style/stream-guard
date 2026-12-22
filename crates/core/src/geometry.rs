@@ -78,6 +78,20 @@ impl Rect {
         )
     }
 
+    /// How far something went left, right, up and down from here to `to`. Browsers cut off what is
+    /// out of view, so the side that went furthest counts.
+    pub fn ways_to(&self, to: &Rect) -> [f64; 4] {
+        let across = [to.x - self.x, to.right() - self.right()];
+        let down = [to.y - self.y, to.bottom() - self.bottom()];
+        let most = |by: [f64; 2]| by[0].max(by[1]).max(0.0);
+        [
+            most(across.map(|by| -by)),
+            most(across),
+            most(down.map(|by| -by)),
+            most(down),
+        ]
+    }
+
     /// The parts of this rectangle that `cut` leaves visible.
     pub fn minus(&self, cut: &Rect) -> Vec<Rect> {
         let Some(hole) = self.intersection(cut) else {

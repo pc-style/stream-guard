@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use crate::{Kind, Rect, Unreadable};
+use crate::{Kind, Moved, Rect, Unreadable};
 
 /// A part of the desktop that viewers must not see.
 #[derive(Clone, Debug, PartialEq)]
@@ -13,6 +13,9 @@ pub struct Cover {
     /// The same for the same secret in the same window across readings, so its cover can follow
     /// it. A keyed hash, so the secret can't be recovered from it.
     pub key: u64,
+    /// Stands for the element that shows the secret and all of its text. `None` when nobody knows, or
+    /// when that text holds the secret more than once and doesn't say which one this is.
+    pub element: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +28,9 @@ pub enum CoverReason {
 #[derive(Clone, Debug)]
 pub struct CoverSet {
     pub started: Instant,
+    /// When this reading was asked for. `started` is earlier when it uses an older answer of an app
+    /// again.
+    pub asked: Instant,
     pub finished: Instant,
     /// The windows that were open, front to back.
     pub windows: Vec<SeenWindow>,
@@ -32,6 +38,11 @@ pub struct CoverSet {
     /// The secrets that don't show, because they are scrolled away or behind another window. Their
     /// windows are covered when a frame can't wait for a reading that would know if they do by then.
     pub out_of_view: Vec<Cover>,
+    /// The covers of this reading and the one before for secrets that someone typed or deleted in
+    /// between. The text around them stayed where it was, so these didn't come from anywhere else.
+    pub edited: Vec<Cover>,
+    /// What moved while the secrets of this reading were located.
+    pub moved: Vec<Moved>,
 }
 
 /// A window that was open when a frame was checked.
