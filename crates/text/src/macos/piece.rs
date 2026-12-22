@@ -6,7 +6,7 @@ use pii_guard_core::Rect;
 
 use super::{
     ax::{self, Element, Limits},
-    page::{Now, Page},
+    page::{Check, Now, Page},
     text::{Origin, contains, hides, lines, utf16_part, utf16_stops},
 };
 
@@ -110,35 +110,39 @@ impl Piece {
     }
 
     /// The same as [`Self::locate`] for something that moves, but where it was when the element was
-    /// at `from`. `None` also when that isn't clear.
+    /// at `from`. `None` also when that isn't clear, and an error when the app doesn't say any more
+    /// where the element is.
     pub(super) fn locate_at(
         &mut self,
         from: &Rect,
         range: Range<usize>,
         front: &[Rect],
         limits: Limits,
-    ) -> Option<Vec<Rect>> {
+    ) -> Result<Option<Vec<Rect>>, Check> {
         const TRIES: usize = 3;
         for _ in 0..TRIES {
             let places = self.locate(range.clone(), &[], limits);
             match self.follow(limits) {
-                Now::Moved => continue,
                 Now::Same => {}
-                Now::Away | Now::Unknown => return None,
+                Now::Moved => continue,
+                Now::Away => return Ok(None),
+                Now::Unknown => return Err(Check::Lost),
             }
-            let now = self.whole?;
+            // It showed when it was read, so without any place this isn't clear either.
+            let places = places.filter(|places| !places.is_empty());
+            let (Some(places), Some(now)) = (places, self.whole) else {
+                return Ok(None);
+            };
             // Another part of it is out of view, and nothing says how much on which side.
             if (now.w - from.w).abs() > 1.0 || (now.h - from.h).abs() > 1.0 {
-                return None;
+                return Ok(None);
             }
             let back = |place: Rect| place.moved(from.x - now.x, from.y - now.y);
-            // It showed when it was read, so without any place this isn't clear either.
-            let places = places.filter(|places| !places.is_empty())?;
             let mut places: Vec<Rect> = places.into_iter().map(back).collect();
             places.retain(|place| !front.iter().any(|window| hides(window, place)));
-            return Some(places);
+            return Ok(Some(places));
         }
-        None
+        Ok(None)
     }
 
     /// Where the first letter of the whole text sits, or the last one.

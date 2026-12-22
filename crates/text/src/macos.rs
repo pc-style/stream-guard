@@ -270,12 +270,23 @@ impl TextReader for Reader {
             };
             // The page can scroll meanwhile.
             let mut now = piece.clone();
-            let check = if is_hidden {
+            let mut check = if is_hidden {
                 self.checks.confirm_hidden(page, &mut now, front, limits)
             } else {
                 let known = places.as_deref().unwrap_or_default();
                 self.checks.confirm(page, &mut now, known, front, limits)
             };
+            let from = piece.whole.filter(|_| !now.trail.is_empty());
+            if let Some(from) = &from
+                && check != Check::Lost
+                && !is_hidden
+            {
+                // The first answer can be for any place on the way.
+                match now.locate_at(from, range, &window.behind, limits) {
+                    Ok(found) => places = found,
+                    Err(lost) => check = lost,
+                }
+            }
             if check == Check::Lost {
                 window.lost = true;
                 if let Some(watched) = self.apps.get_mut(&window.pid) {
@@ -283,11 +294,7 @@ impl TextReader for Reader {
                 }
                 return Some(vec![window.frame]);
             }
-            if let Some(from) = piece.whole.filter(|_| !now.trail.is_empty()) {
-                if !is_hidden {
-                    // The first answer can be for any place on the way.
-                    places = now.locate_at(&from, range, &window.behind, limits);
-                }
+            if let Some(from) = from {
                 let id = window.id.into();
                 let moved = now.trail.iter().map(|&(to, in_view)| Moved {
                     window: id,
