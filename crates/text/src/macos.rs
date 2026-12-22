@@ -2,7 +2,8 @@
 //! server.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::RandomState},
+    hash::BuildHasher,
     mem,
     ops::Range,
     process, thread,
@@ -77,6 +78,7 @@ pub(crate) fn reader() -> Result<Box<dyn TextReader>, ReadError> {
         painted: Painted::default(),
         elements: HashMap::new(),
         last_element: 0,
+        texts: RandomState::new(),
     }))
 }
 
@@ -137,9 +139,11 @@ struct Reader {
     shown: Vec<Shown>,
     checks: Checks,
     painted: Painted,
-    /// The numbers of the elements in the latest reading, and the last one that was given out.
-    elements: HashMap<Element, u64>,
+    /// The numbers of the elements in the latest reading, each with a hash of its text, and the last
+    /// one that was given out.
+    elements: HashMap<(Element, u64), u64>,
     last_element: u64,
+    texts: RandomState,
 }
 
 struct Shown {
@@ -253,12 +257,16 @@ impl TextReader for Reader {
             return Some(vec![window.frame]);
         }
         // What is behind the windows of its own app isn't even read.
-        let is_hidden = window.behind.iter().any(|front| hides(front, &piece.frame));
-        let mut places = if is_hidden {
-            Some(Vec::new())
-        } else {
-            piece.locate(range.clone(), &window.behind, limits)
+        let is_hidden =
+            |piece: &Piece| window.behind.iter().any(|front| hides(front, &piece.frame));
+        let locate = |piece: &Piece| {
+            if is_hidden(piece) {
+                Some(Vec::new())
+            } else {
+                piece.locate(range.clone(), &window.behind, limits)
+            }
         };
+        let mut places = locate(piece);
         if let Some(page) = &piece.page.clone() {
             let front = Front {
                 all: &window.behind,
@@ -267,7 +275,7 @@ impl TextReader for Reader {
                 window: window.id,
             };
             let read_at = piece.frame;
-            let check = if is_hidden {
+            let check = if is_hidden(piece) {
                 self.checks.confirm_hidden(page, piece, front, limits)
             } else {
                 let known = places.as_deref().unwrap_or_default();
@@ -283,8 +291,15 @@ impl TextReader for Reader {
             if check == Check::Away {
                 // It showed there when it was read. The next reading knows that it is gone.
                 places = places.filter(|places| !places.is_empty());
-            } else if piece.frame != read_at && !is_hidden {
-                places = piece.locate(range, &window.behind, limits);
+            } else if piece.frame != read_at {
+                places = match (places, locate(piece)) {
+                    (None, Some(now)) if now.is_empty() => None,
+                    // A part of it went behind another window, but it showed when it was read.
+                    (Some(before), Some(now)) if now.len() < before.len() => {
+                        Some([now, before].concat())
+                    }
+                    (_, now) => now,
+                };
             }
         }
         let frame = &window.frame;
@@ -376,12 +391,13 @@ impl Reader {
     }
 
     /// Numbers the pieces of a window. `elements` holds the numbers from the reading before.
-    fn runs(&mut self, pieces: Vec<Piece>, elements: &HashMap<Element, u64>) -> Vec<Run> {
+    fn runs(&mut self, pieces: Vec<Piece>, elements: &HashMap<(Element, u64), u64>) -> Vec<Run> {
         let window = self.shown.len();
         pieces
             .into_iter()
             .map(|piece| {
-                let number = self.elements.entry(piece.element.clone());
+                let text = self.texts.hash_one(&piece.text);
+                let number = self.elements.entry((piece.element.clone(), text));
                 let number = *number.or_insert_with_key(|element| {
                     elements.get(element).copied().unwrap_or_else(|| {
                         self.last_element += 1;

@@ -25,6 +25,10 @@ const EVERYWHERE: Rect = Rect::new(-1e6, -1e6, 2e6, 2e6);
 /// The most letters that a line may gain between two readings and still count as typed.
 const MOST_TYPED: usize = 16;
 
+/// The most lines whose beginning is located in case someone types there. When more than this many
+/// are new, it wasn't typing.
+const MOST_STARTS: usize = 4;
+
 /// What editors put behind the cursor by themselves when something is opened in front of it.
 const CLOSING: [char; 6] = ['"', '\'', '`', ')', ']', '}'];
 
@@ -57,9 +61,20 @@ struct Typing {
 }
 
 struct Line {
-    /// The corner of the run it is in.
-    at: (f64, f64),
+    /// Where its first letter is. `None` when nobody asked or the app can't say.
+    start: Option<Rect>,
     covers: Vec<Cover>,
+}
+
+/// A line of the current reading.
+struct NewLine {
+    piece: usize,
+    range: Range<usize>,
+    hash: u64,
+    /// Whether the reading before didn't have it.
+    is_new: bool,
+    /// The hash it had in the reading before, when it was typed or shortened since.
+    edited: Option<u64>,
 }
 
 impl Scanner {
@@ -108,6 +123,7 @@ impl Scanner {
         }
         CoverSet {
             started: reading.started,
+            asked: reading.started,
             finished: reading.finished,
             windows: seen_windows(reading),
             covers,
@@ -212,7 +228,9 @@ impl WindowScan<'_> {
         for cell in self.chunks(0..self.pieces.len(), SPACE) {
             self.cover_value_named_by(cell);
         }
-        self.find_typed();
+        let lines = self.find_typed();
+        self.tell_copies_apart();
+        self.remember_lines(lines);
     }
 
     /// Finds the beginnings of secrets that are being typed.
@@ -221,8 +239,8 @@ impl WindowScan<'_> {
     /// prompt. Something was typed when a line is one of the reading before with a few letters
     /// more in one place. It stays a secret in the making until something else follows it, or
     /// until typing goes on in another line. What was typed into a field labelled "Your email" is
-    /// one in any case.
-    fn find_typed(&mut self) {
+    /// one in any case. Returns all lines.
+    fn find_typed(&mut self) -> Vec<NewLine> {
         let mut hashes = HashSet::new();
         let mut lines = Vec::new();
         let mut found = Vec::new();
@@ -243,8 +261,15 @@ impl WindowScan<'_> {
                 let is_new = hashes.insert(hash) && !self.typing.lines.contains_key(&hash);
                 let mut edited = self.typing.shortened.get(&hash).copied();
                 edited = edited.filter(|_| is_new);
+                let range = start..start + line.len();
                 if !is_new && self.typing.unfinished.is_empty() {
-                    lines.push((piece, start..start + line.len(), hash, edited));
+                    lines.push(NewLine {
+                        piece,
+                        range,
+                        hash,
+                        is_new,
+                        edited,
+                    });
                     continue;
                 }
                 for (i, cursor) in cursors(line).enumerate() {
@@ -276,7 +301,13 @@ impl WindowScan<'_> {
                         found.push((stays, place, piece, Found { range, kind }));
                     }
                 }
-                lines.push((piece, start..start + line.len(), hash, edited));
+                lines.push(NewLine {
+                    piece,
+                    range,
+                    hash,
+                    is_new,
+                    edited,
+                });
             }
         }
         self.typing.unfinished.clear();
@@ -286,26 +317,57 @@ impl WindowScan<'_> {
                 self.cover_text(piece, range, kind);
             }
         }
-        self.remember_lines(lines);
+        lines
     }
 
-    /// Notes the lines for the next reading, and which covers belong to a line that was edited
-    /// since the last one. Each comes with its piece, its place in that, its hash and the hash that it
-    /// had before.
-    fn remember_lines(&mut self, lines: Vec<(usize, Range<usize>, u64, Option<u64>)>) {
+    /// An element that holds a secret twice doesn't say which of the two a cover is for. One of them
+    /// can be out of view.
+    fn tell_copies_apart(&mut self) {
+        let mut copies: HashMap<(u64, Option<u64>), usize> = HashMap::new();
+        for cover in self.covers.iter().chain(self.out_of_view.iter()) {
+            *copies.entry((cover.key, cover.element)).or_default() += 1;
+        }
+        for cover in self.covers.iter_mut().chain(self.out_of_view.iter_mut()) {
+            if copies[&(cover.key, cover.element)] > 1 {
+                cover.element = None;
+            }
+        }
+    }
+
+    /// Notes the lines for the next reading, and which covers belong to a line that was edited in its
+    /// place since the last one.
+    fn remember_lines(&mut self, lines: Vec<NewLine>) {
         let before = mem::take(&mut self.typing.lines);
         self.typing.shortened.clear();
-        for (piece, range, hash, edited) in lines {
-            let Piece { run, .. } = self.pieces[piece];
-            let Rect { x, y, .. } = self.runs[run].frame;
+        let new = lines.iter().filter(|line| line.is_new).count();
+        // Those that were asked for before can be typed on after a break.
+        let mut more = MOST_STARTS.saturating_sub(new);
+        for line in lines {
+            let NewLine {
+                piece, range, hash, ..
+            } = line;
+            let run = self.pieces[piece].run;
+            let same = |hash: u64| before.get(&hash).into_iter().flatten();
+            let is_wanted = if line.is_new {
+                new <= MOST_STARTS
+            } else {
+                more > 0 && same(hash).any(|line| line.start.is_some())
+            };
+            let start = is_wanted.then(|| self.start_of(piece, range.clone()));
+            let start = start.flatten();
+            more -= usize::from(is_wanted && !line.is_new);
+
             let covered = self.covered[run].iter();
             let covered =
                 covered.filter(|(part, _)| part.start < range.end && range.start < part.end);
             let covers = covered.flat_map(|(_, covers)| &self.covers[covers.clone()]);
             let covers: Vec<Cover> = covers.cloned().collect();
-            let same = edited.and_then(|hash| before.get(&hash));
-            let is_here = |old: &&Line| (old.at.0 - x).abs() <= 1.0 && (old.at.1 - y).abs() <= 1.0;
-            if let Some(old) = same.and_then(|same| same.iter().find(is_here)) {
+            // The corner of a text field stays where it is while the lines in it scroll.
+            let is_here = |old: &&Line| {
+                let starts = old.start.zip(start);
+                starts.is_some_and(|(a, b)| (a.x - b.x).abs() <= 1.0 && (a.y - b.y).abs() <= 1.0)
+            };
+            if let Some(old) = line.edited.and_then(|hash| same(hash).find(is_here)) {
                 self.edited
                     .extend(old.covers.iter().chain(&covers).cloned());
             }
@@ -316,9 +378,21 @@ impl WindowScan<'_> {
                 let shortened: Vec<_> = shortened.collect();
                 self.typing.shortened.extend(shortened);
             }
-            let line = Line { at: (x, y), covers };
+            let line = Line { start, covers };
             self.typing.lines.entry(hash).or_default().push(line);
         }
+    }
+
+    /// Where the first letter of a line is. `None` when the app can't say for sure.
+    fn start_of(&mut self, piece: usize, line: Range<usize>) -> Option<Rect> {
+        let run = &self.runs[self.pieces[piece].run];
+        run.element?;
+        let text = run.text[line.clone()].trim_start();
+        let at = line.end - text.len();
+        let first = text.chars().next()?.len_utf8();
+        let rects = self.place(piece, at..at + first)?;
+        let is_known = !self.is_anywhere(&rects);
+        rects.first().copied().filter(|_| is_known)
     }
 
     /// How much of the line in front of the cursor was there in the reading before, when the line
@@ -1127,6 +1201,11 @@ mod tests {
             self
         }
 
+        fn element(mut self, element: u64) -> Self {
+            self.runs.last_mut().unwrap().element = Some(element);
+            self
+        }
+
         fn password(mut self) -> Self {
             self.runs.last_mut().unwrap().password = true;
             self
@@ -1817,7 +1896,7 @@ mod tests {
             assert_eq!(before.edited, []);
             ([before.covers, after.covers].concat(), after.edited)
         };
-        let line = |y: f64, text: &str| Screen::default().text(0.0, y, text);
+        let line = |y: f64, text: &str| Screen::default().text(0.0, y, text).element(7);
         for (before, after, count) in [
             ("Call +48 60", "Call +48 601", 1),
             ("To ada@example.com", "To ada@example.comp", 2),
@@ -1829,10 +1908,20 @@ mod tests {
             assert_eq!(covers.len(), count, "{after}");
             assert_eq!(edited, covers, "{after}");
         }
+        // Frames of text fields stay where they are while the text in them scrolls.
+        let field = |scrolled: f64, text: &str| {
+            let frame = Rect::new(0.0, 0.0, 400.0, 400.0);
+            Screen::default().cell(frame, scrolled, text).element(7)
+        };
+        let unsure = |text: &str| Screen::default().text(0.0, 0.0, text);
         for (before, after) in [
             // Moved as well.
             (line(0.0, "Call +48 60"), line(40.0, "Call +48 601")),
             (line(0.0, "To ada@example.com"), line(40.0, "To ada")),
+            (field(0.0, "Call +48 60"), field(40.0, "Call +48 601")),
+            (field(40.0, "To ada@example.com"), field(0.0, "To ada")),
+            // Nobody checked where these are.
+            (unsure("Call +48 60"), unsure("Call +48 601")),
             // Nobody typed these.
             (line(0.0, ""), line(0.0, "To ada@example.com")),
             (line(0.0, "To ada@example.com"), line(0.0, "Sent")),
@@ -1845,6 +1934,43 @@ mod tests {
             assert!(!covers.is_empty());
             assert_eq!(edited, []);
         }
+    }
+
+    #[test]
+    fn a_line_can_be_typed_on_after_a_break() {
+        let mut scanner = Scanner::new();
+        let mut edited = |text: &str| {
+            let screen = Screen::default().text(0.0, 0.0, text).element(7);
+            screen.set(&mut scanner, 1, WINDOW, &Kind::ALL).edited.len()
+        };
+        let counts = ["To ad", "To ada", "To ada", "To ada", "To ada@example.com"].map(&mut edited);
+        assert_eq!(counts, [0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn an_element_with_two_copies_does_not_say_which_one_a_cover_is_for() {
+        let elements = |text: &str| {
+            let covers = Screen::default().text(0.0, 0.0, text).element(7).covers();
+            covers.iter().map(|c| c.element).collect::<Vec<_>>()
+        };
+        assert_eq!(elements("To ada@example.com"), [Some(7)]);
+        assert_eq!(
+            elements("From ada@example.com to ada@example.com"),
+            [None, None]
+        );
+        // One of them is scrolled out of view.
+        let mut asked = 0;
+        let text = "From ada@example.com to ada@example.com";
+        let screen = Screen::default().text(0.0, 0.0, text).element(7);
+        let detector = Detector::new(&Kind::ALL.into(), &[]);
+        let window = window(1, WINDOW, Content::Text(screen.runs));
+        let set = Scanner::new().scan(&reading(vec![window]), &detector, &mut |_, _| {
+            asked += 1;
+            let place = text_rect(40.0, 0.0, "ada@example.com");
+            Some((asked == 1).then_some(place).into_iter().collect())
+        });
+        assert_eq!((set.covers.len(), set.out_of_view.len()), (1, 1));
+        assert_eq!(set.covers[0].element, None);
     }
 
     #[test]

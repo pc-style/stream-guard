@@ -4,9 +4,9 @@ Notable changes are documented here.
 
 ## Unreleased
 
-- Much less is covered while you scroll. Before, the whole window often turned grey, above all on a Mac.
-- While you type or delete a secret, only its letters are covered. Before, the first letters covered a full row and column of the window.
-- On a Mac, a small browser window in front of a larger one no longer covers all of the larger one.
+- Much less is covered while you scroll at a normal speed. Before, the whole window often turned grey, above all on a Mac. A fast scroll still covers most of it.
+- On a Mac and on Linux, the first letters of a secret that you type no longer cover a full row and column of the window.
+- On a Mac, a secret behind a small window of your browser no longer covers all of the larger window.
 
 ## 2.0.2
 

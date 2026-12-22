@@ -35,8 +35,9 @@ pub(super) struct Window {
     pub(super) behind: Vec<Rect>,
     /// Those of the same app. It can only say what is at a point that none of them hides.
     pub(super) behind_own: Vec<Rect>,
-    /// The other windows of the same app in front of this one. Something may shine through them, but
-    /// the app gives them as what is at a point, unless they let the mouse through.
+    /// The other windows of the same app in front of this one, except those that say themselves that
+    /// they are see-through. Something may shine through at their round corners, but the app gives
+    /// them as what is at a point, unless they let the mouse through.
     pub(super) floating_own: Vec<Rect>,
 }
 
@@ -97,12 +98,11 @@ pub(super) fn windows(display: &Rect, skip_own: bool) -> Option<(Vec<Window>, Ve
         (window.behind_own, window.floating_own) = (same_app(&opaque), same_app(&others));
         // Only normal windows, because overlays often forget to say that they are see-through.
         window.opaque = window.layer == 0 && alpha >= 1.0 && is_opaque(window.id);
-        let fronts = if window.opaque {
-            &mut opaque
-        } else {
-            &mut others
-        };
-        fronts.push((window.pid, window.frame));
+        if window.opaque {
+            opaque.push((window.pid, window.frame));
+        } else if alpha >= 1.0 {
+            others.push((window.pid, window.frame));
+        }
         windows.push(window);
     }
     Some((windows, own))

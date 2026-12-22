@@ -277,7 +277,11 @@ impl Checks {
                     // counts.
                     Ok(Some(Shown::Control(control))) => {
                         let check = self.confirms_control(page, &control, front, limits);
-                        let check = check.unwrap_or(Check::Lost);
+                        let mut check = check.unwrap_or(Check::Lost);
+                        // The page can have scrolled while the control was checked.
+                        if check == Check::There && matches!(piece.follow(limits), Now::Away) {
+                            check = Check::Away;
+                        }
                         if check == Check::There && is_whole {
                             self.remember(page, &piece.element, piece.frame, front);
                         }
@@ -445,17 +449,22 @@ impl Now {
         let Ok(look) = Look::at(element, limits) else {
             return Self::Same;
         };
-        let shown = look.frame.and_then(|now| now.intersection(&page.frame));
-        match look
-            .frame
-            .filter(|_| shown.is_some_and(|s| s.w > SPECK && s.h > SPECK))
-        {
-            None => Self::Away,
-            Some(now) if now == *frame => Self::Same,
-            Some(now) => {
-                *frame = now;
-                Self::Moved
-            }
+        let Some(now) = look.frame else {
+            // Without an answer it can be anywhere.
+            return if look.is_nowhere {
+                Self::Away
+            } else {
+                Self::Same
+            };
+        };
+        let shown = now.intersection(&page.frame);
+        if !shown.is_some_and(|shown| shown.w > SPECK && shown.h > SPECK) {
+            Self::Away
+        } else if now == *frame {
+            Self::Same
+        } else {
+            *frame = now;
+            Self::Moved
         }
     }
 }
@@ -572,6 +581,8 @@ fn is_in(element: &Element, outer: &Element, limits: Limits) -> Result<bool, Sto
 struct Look {
     is_control: bool,
     frame: Option<Rect>,
+    /// Whether it has a place, but no width or height there.
+    is_nowhere: bool,
     parent: Option<Element>,
 }
 
@@ -586,6 +597,7 @@ impl Look {
                 Some("AXButton" | "AXCheckBox" | "AXLink" | "AXPopUpButton" | "AXRadioButton")
             ),
             frame: values.frame(1, 2),
+            is_nowhere: values.nowhere(1, 2).is_some(),
             parent: values.element(3),
         })
     }

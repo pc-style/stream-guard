@@ -428,7 +428,7 @@ impl Reader {
                 let id = RunId(self.pieces.len() as u32);
                 // Always starts the same, so an element keeps its number.
                 let number = |piece: &Piece| {
-                    BuildHasherDefault::<DefaultHasher>::default().hash_one(&piece.element)
+                    BuildHasherDefault::<DefaultHasher>::default().hash_one((&piece.element, &text))
                 };
                 let element = piece.as_ref().map(number);
                 self.pieces.push(piece.map(|piece| Source {

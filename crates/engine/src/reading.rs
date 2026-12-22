@@ -119,6 +119,7 @@ fn read_until_failure(
         });
         // The secrets were located after the reading finished, so they may have moved by then.
         set.finished += locating.elapsed();
+        set.asked = began;
         let delay = Duration::from_millis(job.config.delay_ms.into());
         // Not since `set.started`. A reader that takes over an earlier answer goes back to when it
         // got that.

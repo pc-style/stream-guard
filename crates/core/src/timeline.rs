@@ -78,6 +78,7 @@ pub enum Verdict {
 /// A reading, and what changed since the one before it.
 struct Entry {
     started: Instant,
+    asked: Instant,
     finished: Instant,
     windows: Vec<SeenWindow>,
     covers: Vec<Cover>,
@@ -105,6 +106,7 @@ impl Timeline {
         let covers = without_repeats(set.covers);
         let mut entry = Entry {
             started: set.started,
+            asked: set.asked,
             finished: set.finished,
             windows: set.windows,
             shifts: vec![Shift::default(); covers.len()],
@@ -271,13 +273,13 @@ impl Timeline {
         let mut turns = Vec::new();
         for (window, covers) in windows {
             let frame = frame_of(&now.windows, window);
-            let new = Track::new(covers, frame, now.started, now.finished);
+            let new = Track::new(covers, frame, now.started, now.asked);
             match self.tracks.entry(window) {
                 Vacant(entry) => {
                     entry.insert(new);
                 }
                 Occupied(mut entry) => {
-                    turns.extend(entry.get_mut().follow(new));
+                    turns.extend(entry.get_mut().follow(new, now.finished));
                 }
             }
         }
@@ -454,14 +456,14 @@ struct Track {
     unseen: Instant,
     seen: Instant,
     followed: Instant,
-    /// When the last two of these finished. A reading can start with an older answer of another
-    /// app, so two of them can start together although these covers were read one after the other.
-    seen_until: Instant,
-    followed_until: Instant,
+    /// When the last two of these were asked for. Readings that use an older answer of another app
+    /// can start together, although these covers were read one after the other.
+    seen_asked: Instant,
+    followed_asked: Instant,
 }
 
 impl Track {
-    fn new(covers: Vec<Cover>, frame: Option<Rect>, started: Instant, finished: Instant) -> Self {
+    fn new(covers: Vec<Cover>, frame: Option<Rect>, started: Instant, asked: Instant) -> Self {
         Self {
             covers,
             frame,
@@ -470,13 +472,13 @@ impl Track {
             unseen: started,
             seen: started,
             followed: started,
-            seen_until: finished,
-            followed_until: finished,
+            seen_asked: asked,
+            followed_asked: asked,
         }
     }
 
-    /// Goes on to `new`, from the next reading.
-    fn follow(&mut self, mut new: Track) -> Option<Turn> {
+    /// Goes on to `new`, from a reading that ended at `finished`.
+    fn follow(&mut self, mut new: Track, finished: Instant) -> Option<Turn> {
         let steps = pair(&self.covers, &new.covers);
         let trusted = steps.iter().flatten().filter(|s| s.agreed || s.only_copy);
         let shift = trusted
@@ -489,22 +491,22 @@ impl Track {
         };
         if shift.is_still() {
             self.followed = new.seen;
-            self.followed_until = new.seen_until;
+            self.followed_asked = new.seen_asked;
             return None;
         }
 
         // In one place for longer than places are late, so it had come to rest.
         let rested = self.followed - self.seen > PLACES_BEHIND;
         let last = self.motion.filter(|_| !rested);
-        let (unseen, seen, seen_until) = match last {
-            Some(_) => (self.unseen, self.seen, self.seen_until),
-            None => (self.followed, self.followed, self.followed_until),
+        let (unseen, seen, asked) = match last {
+            Some(_) => (self.unseen, self.seen, self.seen_asked),
+            None => (self.followed, self.followed, self.followed_asked),
         };
         let motion = Motion {
             shift,
-            speed: shift.over(new.seen_until.saturating_duration_since(seen_until)),
+            speed: shift.over(new.seen_asked - asked),
             speed_before: last.map_or(Shift::default(), |last| last.speed),
-            longest: new.seen_until - unseen,
+            longest: finished - unseen,
         };
         let reach = match last {
             Some(last) => Reach::Further(motion.past_turn(&last)),
@@ -654,10 +656,10 @@ struct Step {
     votes: usize,
     /// Whether most of them did, and no other movement explains as much.
     agreed: bool,
-    /// Whether both readings saw this secret once in the same element, so this is where it went.
+    /// Whether both readings saw this secret in the same element, so this is where it went.
     same_element: bool,
-    /// The same, or both saw it once in all of the window. Then there is nothing to mix it up with,
-    /// but it can be a new copy in place of the old one.
+    /// The same, or both saw it only once in the window. Then there is nothing to mix it up with, but
+    /// it can be a new copy in place of the old one.
     only_copy: bool,
 }
 
@@ -682,17 +684,6 @@ fn pair(old: &[Cover], new: &[Cover]) -> Vec<Option<Step>> {
         *new_total.entry(cover.window).or_default() += 1;
     }
 
-    let in_elements = |covers: &[Cover]| {
-        let mut copies: HashMap<(u64, u64), usize> = HashMap::new();
-        for cover in covers.iter().filter(|c| c.rect.is_usable()) {
-            if let Some(element) = cover.element {
-                *copies.entry((cover.key, element)).or_default() += 1;
-            }
-        }
-        copies
-    };
-    let (old_in_elements, new_in_elements) = (in_elements(old), in_elements(new));
-
     let mut steps = Vec::new();
     let mut votes: HashMap<(u64, i64, i64), usize> = HashMap::new();
     let whole = |shift: Shift| (shift.0.round() as i32 as i64, shift.1.round() as i32 as i64);
@@ -704,11 +695,7 @@ fn pair(old: &[Cover], new: &[Cover]) -> Vec<Option<Step>> {
             let shift = Shift::between(&old[from].rect, &cover.rect);
             let (x, y) = whole(shift);
             *votes.entry((cover.window, x, y)).or_default() += 1;
-            let element = cover.element.filter(|_| old[from].element == cover.element);
-            let same_element = element.is_some_and(|element| {
-                let place = (cover.key, element);
-                old_in_elements[&place] == 1 && new_in_elements[&place] == 1
-            });
+            let same_element = cover.element.is_some() && old[from].element == cover.element;
             steps.push(Step {
                 from,
                 to,
@@ -953,6 +940,7 @@ mod tests {
         for (started, finished, covers) in readings {
             timeline.push(CoverSet {
                 started: zero + ms(*started),
+                asked: zero + ms(*started),
                 finished: zero + ms(*finished),
                 windows: windows.to_vec(),
                 covers: covers.to_vec(),
@@ -1066,6 +1054,7 @@ mod tests {
             };
             timeline.push(CoverSet {
                 started: zero + ms(started),
+                asked: zero + ms(started),
                 finished: zero + ms(finished),
                 windows: vec![seen(id, cover.rect)],
                 covers: vec![cover],
@@ -1305,9 +1294,24 @@ mod tests {
 
         assert_eq!(covers(&[shown_by(7, 200.0)]), [path]);
         assert!(hides(&covers(&[shown_by(8, 200.0)]), further));
-        // An element can show it twice, and then either can be the one from before.
-        let twice = [shown_by(7, 200.0), shown_by(7, 400.0)];
-        assert!(hides(&covers(&twice), further));
+    }
+
+    /// Pushes readings of a window with two secrets, the first at `y`. Each has the milliseconds at
+    /// which it starts, is asked for and finishes.
+    fn scrolled(zero: Instant, readings: &[(u64, u64, u64, f64)]) -> Timeline {
+        let mut timeline = Timeline::new();
+        for &(started, asked, finished, y) in readings {
+            timeline.push(CoverSet {
+                started: zero + ms(started),
+                asked: zero + ms(asked),
+                finished: zero + ms(finished),
+                windows: vec![seen(1, Rect::new(0.0, 0.0, 800.0, 600.0))],
+                covers: vec![secret(1, 50.0, y), secret(2, 50.0, y + 30.0)],
+                out_of_view: Vec::new(),
+                edited: Vec::new(),
+            });
+        }
+        timeline
     }
 
     /// Another app's answer was used again, so these readings start almost together. The page
@@ -1315,21 +1319,32 @@ mod tests {
     #[test]
     fn readings_that_start_together_do_not_make_a_turn_look_faster() {
         let zero = Instant::now();
-        let at = |y: f64| [secret(1, 50.0, y), secret(2, 50.0, y + 30.0)];
-        let timeline = timeline_with(
-            zero,
-            &[seen(1, Rect::new(0.0, 0.0, 800.0, 600.0))],
-            &[
-                (0, 10, &at(300.0)),
-                (900, 910, &at(300.0)),
-                (901, 1000, &at(260.0)),
-                (902, 1080, &at(290.0)),
-                (1700, 1710, &at(290.0)),
-            ],
-        );
-        let covers = rects(&timeline, zero + ms(950));
+        let readings = [
+            (0, 0, 10, 300.0),
+            (900, 900, 910, 300.0),
+            (901, 990, 1000, 260.0),
+            (902, 1070, 1080, 290.0),
+            (1700, 1700, 1710, 290.0),
+        ];
+        let covers = rects(&scrolled(zero, &readings), zero + ms(950));
         assert!(hides(&covers, Rect::new(50.0, 250.0, 100.0, 60.0)));
         assert!(!touches(&covers, Rect::new(50.0, 100.0, 100.0, 16.0)));
+    }
+
+    /// The page went up by 1 per ms, turned at 1250 and came back. The readings saw the secrets
+    /// right after they started, and then took long to finish.
+    #[test]
+    fn a_reading_that_ends_late_does_not_make_a_turn_look_slower() {
+        let zero = Instant::now();
+        let readings = [
+            (0, 0, 10, 300.0),
+            (1000, 1000, 1010, 300.0),
+            (1060, 1060, 1260, 240.0),
+            (1460, 1460, 1660, 260.0),
+            (1860, 1860, 1870, 260.0),
+        ];
+        let covers = rects(&scrolled(zero, &readings), zero + ms(1250));
+        assert!(hides(&covers, Rect::new(50.0, 50.0, 100.0, 16.0)));
     }
 
     /// Reading for two seconds before scrolling back is no turn: it had come to rest.
@@ -1471,6 +1486,7 @@ mod tests {
                 let covers = has_secret.then(|| wide_secret(1, x, 50.0, 200.0));
                 timeline.push(CoverSet {
                     started,
+                    asked: started,
                     finished: started + ms(10),
                     windows: vec![seen(1, Rect::new(x, 0.0, 400.0, 300.0))],
                     covers: covers.into_iter().collect(),
@@ -1530,6 +1546,7 @@ mod tests {
         for (id, started) in [(1, 0), (2, 100)] {
             timeline.push(CoverSet {
                 started: zero + ms(started),
+                asked: zero + ms(started),
                 finished: zero + ms(started + 10),
                 windows: vec![seen(id, Rect::new(0.0, 0.0, 10.0, 10.0))],
                 covers: Vec::new(),
@@ -1588,6 +1605,7 @@ mod tests {
             for started in [0, 1000, 1400, last] {
                 timeline.push(CoverSet {
                     started: zero + ms(started),
+                    asked: zero + ms(started),
                     finished: zero + ms(started + 10),
                     windows: vec![seen(1, window)],
                     covers: Vec::new(),
@@ -1706,6 +1724,7 @@ mod tests {
                 ] {
                     timeline.push(CoverSet {
                         started: zero + ms(started),
+                        asked: zero + ms(started),
                         finished: zero + ms(started + 10),
                         windows: vec![seen(1, window)],
                         covers: covers.clone(),

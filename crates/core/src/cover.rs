@@ -13,7 +13,8 @@ pub struct Cover {
     /// The same for the same secret in the same window across readings, so its cover can follow
     /// it. A keyed hash, so the secret can't be recovered from it.
     pub key: u64,
-    /// The element that shows the secret, as [`Run::element`](crate::Run::element).
+    /// The element that shows the secret, as [`Run::element`](crate::Run::element). `None` when it
+    /// holds the secret more than once, because then it doesn't say which one this is.
     pub element: Option<u64>,
 }
 
@@ -27,6 +28,9 @@ pub enum CoverReason {
 #[derive(Clone, Debug)]
 pub struct CoverSet {
     pub started: Instant,
+    /// When this reading was asked for. `started` is earlier when it uses an older answer of an app
+    /// again.
+    pub asked: Instant,
     pub finished: Instant,
     /// The windows that were open, front to back.
     pub windows: Vec<SeenWindow>,
