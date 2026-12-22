@@ -2,6 +2,10 @@
 
 Notable changes are documented here.
 
+## 2.0.2
+
+- The app's icon matches the website and is easier to see at small sizes.
+
 ## 2.0.1
 
 - On macOS versions before 27, the app and `pii-guard doctor` crashed until they had the Accessibility permission.
