@@ -1,0 +1,15 @@
+[package]
+name = "pii-guard-obs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "pii_guard_obs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pii-guard-core.workspace = true
+pii-guard-engine.workspace = true
+libloading = "0.9"

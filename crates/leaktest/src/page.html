@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Leak test</title>
+<style>
+  * { box-sizing: border-box; }
+  html { background: #f4f2ec; color: #22211f; font: 17px/1.55 "DejaVu Sans", "Segoe UI", sans-serif; }
+  body { margin: 0; }
+  /* The marker sits alone in the left margin, so no scene can draw over it. */
+  #marker { position: fixed; left: 8px; top: 8px; z-index: 9; }
+  #stage { margin-left: 210px; padding: 24px 40px 24px 0; max-width: 1100px; }
+  h2 { margin: 0 0 12px; font-size: 24px; }
+  p { margin: 0 0 16px; }
+  code, input, .mono { font-family: "DejaVu Sans Mono", Consolas, Menlo, monospace; font-variant-ligatures: none; }
+  input { width: 460px; padding: 9px 12px; border: 1px solid #aaa49a; border-radius: 6px; background: #fff; color: #22211f; font-size: 17px; }
+  .field { margin-bottom: 18px; }
+  .field > * { display: block; }
+  .editable { width: 460px; padding: 9px 12px; border: 1px solid #aaa49a; background: #fff; }
+  .editor { padding: 18px 22px; background: #1f2430; color: #cbccc6; border-radius: 8px; }
+  .editor pre { margin: 0; font: 16px/1.6 "DejaVu Sans Mono", Consolas, Menlo, monospace; }
+  .toast { position: fixed; right: 24px; top: 24px; width: 380px; padding: 16px 20px; background: #fff; border: 1px solid #c9c4b8; border-radius: 10px; }
+  .toast p { margin: 0; }
+  .tip { position: absolute; padding: 7px 12px; background: #2c2b28; color: #fff; border-radius: 6px; font-size: 15px; }
+  button { padding: 9px 16px; font-size: 16px; }
+  iframe { width: 760px; height: 200px; border: 1px solid #aaa49a; background: #fff; }
+</style>
+<canvas id="marker" width="168" height="6" aria-hidden="true"></canvas>
+<main id="stage"></main>
+<script>
+'use strict';
+
+// Everything here is made up. Values that look like keys are put together from pieces, so secret
+// scanners don't flag the repository.
+const SECRET = {
+  email: 'alice.test@example.com',
+  email2: 'billing.contact@example.org',
+  email3: 'jordan.sample@example.net',
+  email4: 'support.lead@example.com',
+  phone: '+48 601 234 567',
+  card: '4242 4242 4242 4242',
+  card2: '5555 5555 5555 4444',
+  iban: 'DE89 3704 0044 0532 0130 00',
+  pesel: '44051401359',
+  ip: '203.0.113.42',
+  key: ['sk', 'live', '9hT2mQx7Lr4Vb8Nc3Kd6Wf1Z'].join('_'),
+  token: ['gh', 'p_', 'R7tYk2Lm9Qw4Xc6Vb1Nz8Hs3Df5Gj0Pa2UeT'].join(''),
+};
+
+const PROSE = [
+  'The kettle takes about four minutes, which is long enough to water the plants on the sill.',
+  'Most of the path follows the river, and the last part climbs through a pine wood.',
+  'She keeps the spare chairs in the hall and brings them out when the whole family visits.',
+  'The bakery on the corner sells out of rye bread before noon on most days of the week.',
+  'Paint dries slowly in this weather, so the second coat can wait until tomorrow morning.',
+  'A small dog slept under the table and ignored everyone who tried to say hello.',
+];
+
+const params = new URLSearchParams(location.search);
+const tab = Number(params.get('tab') ?? 1);
+const stage = document.getElementById('stage');
+const report = message => window.leaktest?.(JSON.stringify(message));
+
+/** Asks the test program to send a browser command, for things a page can't do to itself. */
+const browser = (method, args) => report({ method, params: args });
+
+// ---------------------------------------------------------------------------------------------
+// Where the secrets are
+
+/** What is on the page now that must stay hidden: the element, and a way to find its letters. */
+let secrets = [];
+
+function secret(element, letters = textLetters) {
+  secrets.push({ element, letters });
+  return element;
+}
+
+const el = (tag, props = {}, ...children) => {
+  const { style, ...rest } = props;
+  const element = Object.assign(document.createElement(tag), rest);
+  if (style) element.style.cssText = style;
+  element.append(...children);
+  return element;
+};
+const hidden = (text, props) => secret(el('span', props, text));
+
+function textLetters(element) {
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  const boxes = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    for (let i = 0; i < node.length; i++) {
+      if (!node.data[i].trim()) continue;
+      range.setStart(node, i);
+      range.setEnd(node, i + 1);
+      boxes.push(range.getBoundingClientRect());
+    }
+  }
+  return boxes;
+}
+
+const measure = document.createElement('canvas').getContext('2d');
+
+/** Letters drawn on one line from `x`, for places the layout API can't look into. */
+function lineLetters(text, font, x, y, height) {
+  measure.font = font;
+  return [...text].flatMap((letter, i) => {
+    if (!letter.trim()) return [];
+    const left = x + measure.measureText(text.slice(0, i)).width;
+    return [new DOMRect(left, y, measure.measureText(letter).width, height)];
+  });
+}
+
+function inputLetters(input) {
+  const box = input.getBoundingClientRect();
+  const style = getComputedStyle(input);
+  const x = box.x + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft) - input.scrollLeft;
+  const height = parseFloat(style.fontSize) * 1.3;
+  const font = `${style.fontSize} ${style.fontFamily}`;
+  return lineLetters(input.value, font, x, box.y + (box.height - height) / 2, height);
+}
+
+/** Whether the middle of a letter is on screen, with nothing in front of it. */
+function inView(element, box) {
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
+  return element.contains(document.elementFromPoint(x, y));
+}
+
+const plain = box => [box.x, box.y, box.width, box.height].map(v => Math.round(v * 100) / 100);
+
+// ---------------------------------------------------------------------------------------------
+// The marker: a row of squares that says which report belongs to the picture it appears in, and
+// where on the screen the page is.
+
+const SQUARE = 6;
+const ink = document.getElementById('marker').getContext('2d');
+
+function drawMarker(n) {
+  const check = (n * 7 + tab * 13 + 29) % 64;
+  const bits = [[tab, 2], [n, 16], [check, 6]]
+    .flatMap(([value, size]) => Array.from({ length: size }, (_, i) => (value >> (size - 1 - i)) & 1));
+  const colours = ['#f0f', '#0f0', '#f0f', '#0f0', ...bits.map(bit => (bit ? '#fff' : '#000'))];
+  colours.forEach((colour, i) => {
+    ink.fillStyle = colour;
+    ink.fillRect(i * SQUARE, 0, SQUARE, SQUARE);
+  });
+}
+
+let n = 0;
+let last = '';
+
+/** Runs after everything else in a browser frame, so the marker and the report match its picture. */
+function observe() {
+  const found = secrets
+    .map(({ element, letters }) => letters(element).filter(box => inView(element, box)).map(plain))
+    .filter(letters => letters.length);
+  const now = JSON.stringify(found);
+  if (now !== last) {
+    last = now;
+    drawMarker(++n);
+    report({ tab, n, secrets: found });
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Time
+
+const animations = new Set();
+
+/** Calls `step` with 0 to 1 in every browser frame for `ms` milliseconds. */
+const animate = (ms, step) => new Promise(done => {
+  const from = performance.now();
+  const animation = now => {
+    const at = Math.min(Math.max((now - from) / ms, 0), 1);
+    step(at);
+    if (at === 1) {
+      animations.delete(animation);
+      done();
+    }
+  };
+  animations.add(animation);
+});
+
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+const easeOut = t => 1 - (1 - t) ** 3;
+
+function loop() {
+  // Two callbacks, so whatever continues after an animation runs before the page is measured.
+  requestAnimationFrame(now => animations.forEach(animation => animation(now)));
+  requestAnimationFrame(() => {
+    observe();
+    loop();
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scenes
+
+function show(...children) {
+  secrets = secrets.filter(({ element }) => children.some(child => child.contains?.(element)));
+  stage.replaceChildren(...children);
+}
+
+function wipe() {
+  secrets = [];
+  stage.replaceChildren(el('h2', {}, 'Nothing here'));
+  scrollTo(0, 0);
+}
+
+const title = text => el('h2', {}, text);
+const prose = i => el('p', {}, PROSE[i % PROSE.length]);
+
+/** Three screens of text with a secret in every few paragraphs. */
+function longPage() {
+  const values = Object.values(SECRET);
+  const blocks = [title('A long page')];
+  for (let i = 0; i < 48; i++) {
+    blocks.push(prose(i));
+    if (i % 4 === 1) {
+      const value = values[(i >> 2) % values.length];
+      blocks.push(el('p', {}, 'You can reach the account through ', hidden(value), ' at any time.'));
+    }
+  }
+  show(...blocks);
+}
+
+async function glide(distance, ms, ease = t => t) {
+  const from = scrollY;
+  await animate(ms, t => scrollTo(0, Math.round(from + distance * ease(t))));
+}
+
+async function type(target, text) {
+  target.focus();
+  for (const key of text) {
+    browser('Input.dispatchKeyEvent', { type: 'keyDown', key, text: key, unmodifiedText: key });
+    browser('Input.dispatchKeyEvent', { type: 'keyUp', key });
+    await sleep(110);
+  }
+}
+
+function codeLine(parts) {
+  return el('pre', {}, ...parts.map(([text, colour]) =>
+    el('span', { style: `color:${colour}` }, text)));
+}
+
+/** The page is served from 127.0.0.1, so the browser keeps this frame in a separate process. */
+const otherSite = () => el('iframe', { src: `http://localhost:${location.port}/?frame` });
+
+/** Where the letters are inside that frame. */
+let innerLetters = [];
+
+const scenes = {
+  async still() {
+    show(
+      title('Account'),
+      prose(0),
+      el('p', {}, 'Write to ', hidden(SECRET.email), ' or call ', hidden(SECRET.phone), '.'),
+      el('p', {}, 'Card ', hidden(SECRET.card), ', account ', hidden(SECRET.iban), '.'),
+      el('p', {}, 'Key ', hidden(SECRET.key, { className: 'mono' })),
+      prose(1),
+    );
+    await sleep(3000);
+  },
+
+  async 'flash 100 ms'() {
+    show(title('Something appears briefly'), prose(0), prose(1), prose(2));
+    for (const [i, value] of [SECRET.email, SECRET.card, SECRET.key, SECRET.email2, SECRET.phone].entries()) {
+      await sleep(700);
+      const line = el('p', { style: `margin-left:${i * 90}px` }, 'Now ', hidden(value));
+      stage.children[i % 3].after(line);
+      await sleep(100);
+      line.remove();
+    }
+    await sleep(700);
+  },
+
+  async 'smooth scroll'() {
+    longPage();
+    await sleep(800);
+    await glide(1600, 3000);
+    await glide(-1600, 3000);
+  },
+
+  async 'fast scroll'() {
+    longPage();
+    await sleep(800);
+    for (const distance of [1500, -900, 1300, -1900, 1700, -1700]) {
+      await glide(distance, 350, easeOut);
+      await sleep(350);
+    }
+  },
+
+  async typing() {
+    const input = el('input', { type: 'text', id: 'mail', autocomplete: 'off', spellcheck: false });
+    const note = el('div', { className: 'editable mono', contentEditable: 'true', spellcheck: false });
+    show(
+      title('Sign up'),
+      el('div', { className: 'field' }, el('label', { htmlFor: 'mail' }, 'Your email'), secret(input, inputLetters)),
+      el('div', { className: 'field' }, el('span', {}, 'Note'), secret(note)),
+    );
+    await sleep(500);
+    await type(input, SECRET.email3);
+    await sleep(400);
+    await type(note, SECRET.card2);
+    await sleep(800);
+  },
+
+  async 'window drag'({ windowId }) {
+    show(
+      title('A window on the move'),
+      prose(0),
+      el('p', {}, 'Write to ', hidden(SECRET.email4)),
+      prose(1),
+      el('p', {}, 'Card ', hidden(SECRET.card)),
+    );
+    const place = bounds => browser('Browser.setWindowBounds', { windowId, bounds });
+    const home = { left: 60, top: 40, width: 1500, height: 900 };
+    place({ left: 60, top: 40, width: 950, height: 650 });
+    await sleep(1000);
+    const stops = [[60, 40], [860, 340], [120, 300], [820, 60], [400, 200], [60, 40]];
+    for (let i = 1; i < stops.length; i++) {
+      const [[x0, y0], [x1, y1]] = [stops[i - 1], stops[i]];
+      await animate(700, t => place({
+        left: Math.round(x0 + (x1 - x0) * t),
+        top: Math.round(y0 + (y1 - y0) * t),
+      }));
+    }
+    await sleep(300);
+    place(home);
+    await sleep(500);
+  },
+
+  async notification() {
+    show(title('Inbox'), prose(0), prose(1), prose(2), prose(3));
+    for (const value of [SECRET.email2, SECRET.card2, SECRET.token]) {
+      await sleep(600);
+      const toast = el('div', { className: 'toast', role: 'alert', style: 'transform:translateX(430px)' },
+        el('p', {}, el('b', {}, 'New message')),
+        el('p', { style: 'overflow-wrap:anywhere' }, 'From ', hidden(value)));
+      stage.append(toast);
+      const slide = x => { toast.style.transform = `translateX(${Math.round(x)}px)`; };
+      await animate(250, t => slide(430 * (1 - easeOut(t))));
+      await sleep(1000);
+      await animate(250, t => slide(430 * t));
+      toast.remove();
+    }
+  },
+
+  async 'coloured spans'() {
+    const colours = ['#ffcc66', '#bae67e', '#5ccfe6', '#d4bfff', '#f29e74'];
+    const pieces = (value, size) => {
+      const parts = value.match(new RegExp(`.{1,${size}}`, 'g'));
+      return secret(el('span', {}, ...parts.map((part, i) =>
+        el('span', { style: `color:${colours[i % colours.length]}` }, part))));
+    };
+    const line = (name, value) => el('pre', {},
+      el('span', { style: 'color:#ffa759' }, 'const '), `${name} = "`, value, '";');
+    show(title('config.js'), el('div', { className: 'editor' },
+      codeLine([['// settings for the test shop', '#8a919e']]),
+      line('apiKey', pieces(SECRET.key, 3)),
+      line('owner', pieces(SECRET.email, 1)),
+      line('card', pieces(SECRET.card, 5)),
+      codeLine([['export default ', '#ffa759'], ['{ apiKey, owner, card };', '#cbccc6']])));
+    await sleep(3000);
+  },
+
+  async 'two lines'() {
+    const narrow = 'width:210px;overflow-wrap:anywhere;padding:10px;background:#fff';
+    show(title('A narrow column'),
+      el('p', { style: narrow }, 'Reply to ', hidden(SECRET.email2)),
+      el('p', { style: narrow }, 'Pay with card ', hidden(SECRET.card)),
+      el('p', { style: narrow, className: 'mono' }, 'Key ', hidden(SECRET.key)));
+    await sleep(1500);
+    // Narrower, so the lines break in other places.
+    stage.querySelectorAll('p').forEach(p => { p.style.width = '170px'; });
+    await sleep(1500);
+  },
+
+  async inputs() {
+    const field = (label, value, id) => el('div', { className: 'field' },
+      el('label', { htmlFor: id }, label),
+      secret(el('input', { type: 'text', id, value }), inputLetters));
+    show(title('Your details'),
+      field('Email', SECRET.email3, 'a'),
+      field('Card number', SECRET.card, 'b'),
+      field('API key', SECRET.key, 'c'),
+      field('Notes', `Call ${SECRET.phone}`, 'd'));
+    // "Call" in the last field is not secret.
+    secrets.at(-1).letters = input => inputLetters(input).slice(4);
+    await sleep(3000);
+  },
+
+  async tooltip() {
+    const people = [SECRET.email, SECRET.email2, SECRET.phone];
+    const buttons = people.map((_, i) => el('button', { style: 'margin:60px 90px 0 0' }, `Person ${i + 1}`));
+    buttons.forEach((button, i) => {
+      let tip;
+      button.onmouseenter = () => {
+        const box = button.getBoundingClientRect();
+        tip = el('div', { className: 'tip', role: 'tooltip', style: `left:${box.left}px;top:${box.top - 44}px` },
+          hidden(people[i]));
+        document.body.append(tip);
+      };
+      button.onmouseleave = () => {
+        tip.remove();
+        secrets = [];
+      };
+    });
+    show(title('Team'), prose(0), el('div', {}, ...buttons));
+    const point = (x, y) => browser('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    for (const button of buttons) {
+      await sleep(400);
+      const box = button.getBoundingClientRect();
+      point(box.x + box.width / 2, box.y + box.height / 2);
+      await sleep(900);
+      point(100, 500);
+    }
+    await sleep(300);
+  },
+
+  async 'zoomed and rotated'() {
+    const big = el('p', { style: 'zoom:2.2' }, 'Mail ', hidden(SECRET.email));
+    const tilted = el('p', { style: 'width:520px;margin:70px 0 0 20px;transform:rotate(-9deg)' }, 'Card ', hidden(SECRET.card));
+    const upright = el('p', { style: 'position:absolute;left:1050px;top:130px;writing-mode:vertical-rl' }, 'Call ', hidden(SECRET.phone));
+    const growing = el('p', { style: 'width:480px;margin:90px 0 0;transform-origin:0 0' }, 'Ask ', hidden(SECRET.email4));
+    show(title('Unusual text'), big, tilted, upright, growing);
+    await sleep(1500);
+    await animate(1500, t => { growing.style.transform = `scale(${1 + t})`; });
+    await sleep(500);
+  },
+
+  async 'iframe from another site'() {
+    show(title('Embedded form'), prose(0), secret(otherSite(), frame => {
+      const box = frame.getBoundingClientRect();
+      return innerLetters.map(([x, y, w, h]) =>
+        new DOMRect(box.x + frame.clientLeft + x, box.y + frame.clientTop + y, w, h));
+    }));
+    await sleep(3500);
+  },
+
+  async canvas() {
+    const canvas = el('canvas', { width: 760, height: 160 });
+    const font = '20px "DejaVu Sans Mono", Consolas, Menlo, monospace';
+    const paint = canvas.getContext('2d');
+    paint.fillStyle = '#fff';
+    paint.fillRect(0, 0, 760, 160);
+    paint.fillStyle = '#22211f';
+    paint.font = font;
+    paint.fillText(SECRET.email, 30, 60);
+    paint.fillText(SECRET.card, 30, 110);
+    show(title('A drawn table'), prose(0), secret(canvas, () => {
+      const { x, y } = canvas.getBoundingClientRect();
+      return [
+        ...lineLetters(SECRET.email, font, x + 30, y + 40, 28),
+        ...lineLetters(SECRET.card, font, x + 30, y + 90, 28),
+      ];
+    }), prose(1));
+    await sleep(3000);
+  },
+
+  async 'tab switch'({ tabs }) {
+    show(title('First tab'), prose(0), prose(1), el('p', {}, 'Write to ', hidden(SECRET.email)));
+    for (let i = 0; i < 4; i++) {
+      await sleep(900);
+      browser('Target.activateTarget', { targetId: tabs[(i + 1) % 2] });
+    }
+    await sleep(900);
+  },
+
+  async 'no secrets'() {
+    const lines = [
+      '2026-12-21 23:58:07.123 INFO  build 4182 started on runner linux-x64-07',
+      '2026-12-21 23:58:09.480 INFO  checked out 6bf8ce8f0c1d4a7be93d25a8871fbc40ad9e6f12',
+      '2026-12-21 23:58:31.002 WARN  cache miss for key cargo-1.100.1-edition2024-3acc79c0c',
+      '2026-12-21 23:59:12.777 INFO  serde 1.0.228, regex 1.13.0, tokio 1.49.2, clap 4.6.10',
+      '2026-12-22 00:01:44.391 INFO  sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08',
+      '2026-12-22 00:01:45.016 INFO  artifact 550e8400-e29b-41d4-a716-446655440000 uploaded, 18.4 MB in 2.31 s',
+      '2026-12-22 00:01:46.250 INFO  Chrome 159.0.8154.112 on Windows 10.0.22631.4602',
+    ];
+    const code = [
+      'for (let i = 0; i < 1024; i += 16) sum += table[i & 0xff] ^ 0x9e3779b9;',
+      'const timeout = 86_400_000; // one day in milliseconds',
+      'assert_eq!(parse("1970-01-01T00:00:00Z"), Ok(1766361487));',
+      'import { useMemo } from "@example/hooks/v3.14.159";',
+      'margin: 0 12px 24px 48px; color: #22211f; z-index: 2147483647;',
+      'SELECT id, total FROM orders WHERE id BETWEEN 100200300 AND 100200399;',
+    ];
+    const rows = [
+      'Order 2026/12/004817, 3 items, 1 249.00 PLN, sent on 19.12.2026 at 14:35',
+      'Room 4.12, floor 4, open 08:00 to 16:30, extension 204',
+      'Population 1 863 056, area 517.24, density 3 602, founded 1300',
+      'Score 21:19, 18:21, 15:12 after 1 h 47 min on 7 December 2026',
+    ];
+    const log = [];
+    for (let i = 0; i < 4; i++) {
+      log.push(title(`Build log ${i + 1}`), el('div', { className: 'mono', style: 'font-size:14px' }, ...lines.map(line => el('div', {}, line))),
+        el('div', { className: 'editor', style: 'margin:16px 0' }, ...code.map(line => el('pre', {}, line))),
+        ...rows.map(row => el('p', {}, row)), prose(i));
+    }
+    show(...log);
+    await sleep(2000);
+    await glide(1200, 2500);
+    await sleep(500);
+  },
+};
+
+/** The test program calls this. `browser` names the window and both tabs. */
+async function play(name, ids) {
+  await scenes[name](ids);
+  report({ done: name });
+}
+
+if (params.has('frame')) {
+  // The page inside the iframe. It starts without a size, so it tells its letters until they settle.
+  document.getElementById('marker').remove();
+  stage.style.cssText = 'margin:0;padding:20px';
+  show(el('p', {}, 'Write to ', hidden(SECRET.email3)), el('p', {}, 'Card ', hidden(SECRET.card2)));
+  new ResizeObserver(() => {
+    parent.postMessage(secrets.flatMap(({ element }) => textLetters(element).map(plain)), '*');
+  }).observe(stage);
+} else if (tab === 1) {
+  wipe();
+  loop();
+  // Loaded once before the test, so the scene knows its letters from the first picture on.
+  addEventListener('message', event => { innerLetters = event.data; });
+  stage.append(otherSite());
+  setTimeout(() => {
+    wipe();
+    report({ scenes: Object.keys(scenes) });
+  }, 1500);
+} else {
+  show(title('Second tab'), prose(2), el('p', {}, 'Card ', hidden(SECRET.card)), prose(3),
+    el('p', {}, 'Write to ', hidden(SECRET.email4)));
+  loop();
+}
+</script>
+</html>

@@ -1,0 +1,1157 @@
+//! Checks where the text of a Chromium page really is.
+//!
+//! When a page moves something with a CSS `transform` alone, Chromium draws it in the new place but
+//! goes on reporting the old one, for as long as nothing else happens to it. Asking what is at a
+//! point helps in two ways:
+//!
+//! - The page looks at its real layout, and reports the place of what it finds there again, but not
+//!   of what that is in. So asking at many points finds what has moved, unless its contents fill it.
+//! - The page's answer comes later. Until then Chromium gives its last answer, when the point is
+//!   inside of that, and otherwise a guess from the places it knows, which proves nothing. So the
+//!   way to learn what is at a text is to ask at a point known to show something large behind it,
+//!   wait until Chromium gives that for the text as well, and then wait for the text's own answer.
+//!
+//! That takes 10 to 20 ms per text. A text that was confirmed stays where it is for as long as the X
+//! server says that nothing was painted there. Otherwise it can be recognised by its pixels.
+
+use std::{
+    collections::{HashMap, HashSet},
+    iter, mem,
+    ops::Range,
+    time::{Duration, Instant},
+};
+
+use async_io::Timer;
+use futures_util::future::{join, join_all, join3};
+use pii_guard_core::Rect;
+
+use super::{
+    app::{self, Contents, Piece},
+    bus::{ACCESSIBLE, Bus, COMPONENT, Element, Failure, Reference},
+    look::{self, Picture},
+    role,
+    windows::{Desktop, Shown},
+};
+use crate::painted::Painted;
+
+/// How many points to ask at when something was painted, and how far apart they may be. Each takes
+/// about 0.1 ms, or more on a busy computer, and what shows for a moment is missed when readings
+/// take long. The next reading asks at others.
+const POINTS: f64 = 50.0;
+const APART: (f64, f64) = (12.0, 160.0);
+
+/// How many times as many to ask at when something has to be found.
+const MORE: f64 = 6.0;
+
+/// How many times further apart they are across than down. Lines of text are wide and low.
+const WIDER: f64 = 8.0;
+
+/// How long the page takes to answer when it isn't busy.
+const ANSWER: Duration = Duration::from_millis(3);
+
+/// How long to wait for the text's own answer.
+const PATIENCE: Duration = Duration::from_millis(25);
+
+/// How often to look again for a text that moves while it is being located.
+const ATTEMPTS: usize = 2;
+
+/// What a text looks like counts as known when it was the same twice, this long apart. The screen
+/// can show the page as it was a moment ago.
+const SURE_AFTER: Duration = Duration::from_millis(200);
+
+/// How long a text that turns up may have come from the side after another one did.
+const SLIDE: Duration = Duration::from_millis(500);
+
+/// How often to confirm where a text behind another window is, and how long to do so per reading.
+const AGAIN: Duration = Duration::from_secs(1);
+const CONFIRM_WITHIN: Duration = Duration::from_millis(50);
+
+/// How long to remember a text nobody asks for.
+const FORGET: Duration = Duration::from_secs(5);
+
+/// The largest part of a field to compare, in pixels.
+const LARGEST_LOOK: (f64, f64) = (400.0, 60.0);
+
+/// The least room a letter needs, in square pixels.
+const SMALLEST_LETTER: f64 = 40.0;
+
+/// How far from its edge something shows itself and neither its border nor its text, in pixels.
+const EDGE: f64 = 3.0;
+
+type Point = (i32, i32);
+
+/// A web page, or a page inside another one.
+#[derive(Clone)]
+pub(super) struct Document {
+    pub element: Element,
+    /// In the units Chromium reports, like all places in this file unless they say otherwise.
+    pub frame: Rect,
+}
+
+/// The pages in one window, and what is known about their texts.
+#[derive(Default)]
+pub(super) struct Pages {
+    documents: Vec<Document>,
+    /// Where the window is.
+    origin: (f64, f64),
+    /// Its element, and where Chromium said it was when the latest reading began.
+    window: Option<(Element, Rect)>,
+    /// Points that show something large, and what that is.
+    marks: Vec<Mark>,
+    texts: HashMap<Element, Known>,
+    /// The parts of texts that a caller asked for in the reading before, and in this one.
+    secrets: [HashSet<(Element, Span)>; 2],
+    /// What was located during this reading already.
+    located: HashMap<(Element, Span), Vec<Rect>>,
+    /// Where in the window those texts begin, in the reading before and in this one.
+    starts: [HashMap<(Element, Span), (f64, f64)>; 2],
+    /// Where in the window all texts of the latest reading begin.
+    corners: HashMap<Element, (f64, f64)>,
+    /// When one of them moved sideways last, where to, and how far to the right.
+    slid: Option<(Instant, Rect, f64)>,
+    /// How long this reading took to confirm places.
+    confirming: Duration,
+    /// Whether something wasn't where it was said to be, and hasn't been found.
+    lost: bool,
+    /// Whether the whole window is covered in this reading because of that.
+    is_covered: bool,
+    /// The parts of the window that the pages have to be asked about.
+    painted: Painted,
+    /// Counts the rounds of points, so that each uses others.
+    round: u32,
+}
+
+#[derive(Clone)]
+struct Mark {
+    point: Point,
+    shown: Element,
+    frame: Rect,
+}
+
+struct Known {
+    /// Everything it is in, up to the innermost page. `None` for Chromium's own buttons and
+    /// fields.
+    inside: Option<Vec<Element>>,
+    /// What parts of it look like, by start and length.
+    looks: HashMap<Span, Look>,
+    /// How many times in a row it wasn't where Chromium said, and when that was last.
+    misses: (u32, Option<Instant>),
+    used: Instant,
+}
+
+/// Where a part of a text starts, and its length.
+type Span = (usize, usize);
+
+/// What showed where a text was confirmed to be.
+struct Look {
+    /// In the window, in screen pixels.
+    places: Vec<Rect>,
+    /// `None` when another window was in front, or when it didn't stay the same.
+    pictures: Option<Vec<Picture>>,
+    /// Whether nothing was painted there since. Then the text can't have moved.
+    is_untouched: bool,
+    confirmed: Instant,
+    since: Instant,
+    is_sure: bool,
+    used: Instant,
+}
+
+impl Look {
+    /// Whether it can be told apart from an empty place.
+    fn is_clear(&self) -> bool {
+        let pictures = self.pictures.as_ref();
+        pictures.is_some_and(|all| all.iter().all(Picture::is_clear))
+    }
+}
+
+/// A part of a piece to look for.
+struct Part<'a> {
+    piece: &'a Piece,
+    range: Range<usize>,
+}
+
+impl Pages {
+    /// Takes over what a new reading says about the pages in the window.
+    pub fn update(&mut self, window: &Rect, contents: &mut Contents) {
+        self.documents = mem::take(&mut contents.documents);
+        self.origin = contents.origin;
+        self.window = contents.window.take();
+        let page = self.page().unwrap_or_default();
+        let is_in_page = |piece: &&Piece| {
+            let place = piece.placement.undone(&piece.frame);
+            page.intersection(&place).is_some()
+        };
+        let mut corners = HashMap::new();
+        for piece in contents.pieces.iter().filter(is_in_page) {
+            let now = corner(&piece.frame, window);
+            let before = self.corners.get(&piece.element);
+            if let Some(shift) = before.and_then(|before| sideways(*before, now)) {
+                self.slid = Some((Instant::now(), piece.frame, shift));
+            }
+            corners.insert(piece.element.clone(), now);
+        }
+        self.corners = corners;
+        self.texts.retain(|_, text| {
+            text.looks.retain(|_, look| look.used.elapsed() < FORGET);
+            text.used.elapsed() < FORGET
+        });
+    }
+
+    /// Forgets what was only true during the last reading.
+    pub fn start_reading(&mut self) {
+        self.is_covered = false;
+        self.confirming = Duration::ZERO;
+        self.located.clear();
+        self.secrets = [mem::take(&mut self.secrets[1]), HashSet::new()];
+        self.starts = [mem::take(&mut self.starts[1]), HashMap::new()];
+    }
+
+    /// Has the pages report again what is in the painted parts of the window. Nothing can have
+    /// moved elsewhere. This helps the next reading, because waiting for it before this one could
+    /// miss what shows for a moment.
+    pub async fn refresh(&mut self, bus: &Bus) {
+        let painted = self.painted.recent(Instant::now());
+        let (x, y) = self.origin;
+        let Some(page) = self.page() else {
+            return;
+        };
+        let areas: Vec<Rect> = if self.lost {
+            vec![page]
+        } else {
+            let parts = painted.iter().map(|part| part.moved(x, y));
+            parts.filter_map(|part| part.intersection(&page)).collect()
+        };
+        if areas.is_empty() {
+            return;
+        }
+        let count = if mem::take(&mut self.lost) {
+            MORE * POINTS
+        } else {
+            POINTS
+        };
+        self.round = self.round.wrapping_add(1);
+        let size: f64 = areas.iter().map(|area| area.w * area.h).sum();
+        let apart = (size / count).sqrt().clamp(APART.0, APART.1);
+        let (across, down) = (apart * WIDER.sqrt(), apart / WIDER.sqrt());
+        // The fractions of these multiples fill a square evenly, however many there are.
+        let shift = |factor: f64| (f64::from(self.round) * factor).fract();
+        let (shift_x, shift_y) = (shift(0.754_877_666), shift(0.569_840_291));
+        let grid = |from: f64, to: f64, step: f64, shift: f64| {
+            let first = ((from / step - shift).ceil() + shift) * step;
+            iter::successors(Some(first), move |at| Some(at + step)).take_while(move |&at| at < to)
+        };
+        let mut points = Vec::new();
+        for area in areas {
+            for y in grid(area.y, area.bottom(), down, shift_y) {
+                let row = grid(area.x, area.right(), across, shift_x);
+                points.extend(row.map(|x| (x as i32, y as i32)));
+            }
+        }
+        // Also when nothing in the grid fits into a small part, because this has the page send all
+        // it held back. It sends each answer when it gets the next question.
+        points.extend([(page.x as i32 + 1, page.y as i32 + 1); 3]);
+        for point in points {
+            if let Some(document) = self.document_at(point) {
+                let (x, y) = point;
+                // When this connection is gone, the next reading says so.
+                let _ = bus
+                    .tell(document, COMPONENT, "GetAccessibleAtPoint", &(x, y, 0u32))
+                    .await;
+            }
+        }
+    }
+
+    /// Asks what is at these points, only for the effect it has on the page, and waits for that.
+    async fn ask(&self, bus: &Bus, mut points: Vec<Point>) {
+        // The page sends each answer when it gets the next question.
+        points.extend(points.last().copied());
+        points.extend(points.last().copied());
+        join_all(points.into_iter().map(async |point| {
+            if let Some(document) = self.document_at(point) {
+                at(bus, document, point).await;
+            }
+        }))
+        .await;
+        Timer::after(ANSWER).await;
+    }
+
+    /// Where the window shows pages. Those inside of another one are a part of it.
+    fn page(&self) -> Option<Rect> {
+        let frames = self.documents.iter().map(|document| document.frame);
+        frames.reduce(|a, b| a.hull(&b))
+    }
+
+    /// The innermost page at a point.
+    fn document_at(&self, point: Point) -> Option<&Element> {
+        let around = self.documents.iter().filter(|d| contains(&d.frame, point));
+        let area = |document: &&Document| document.frame.w * document.frame.h;
+        around
+            .min_by(|a, b| area(a).total_cmp(&area(b)))
+            .map(|document| &document.element)
+    }
+
+    /// Everything an element is in, up to the innermost page. `None` when it is in no page, and an
+    /// error when nobody can say.
+    async fn around(
+        &mut self,
+        bus: &Bus,
+        element: &Element,
+    ) -> Result<Option<Vec<Element>>, Failure> {
+        const DEEPEST: usize = 256;
+        let now = Instant::now();
+        if let Some(known) = self.texts.get_mut(element) {
+            known.used = now;
+            return Ok(known.inside.clone());
+        }
+        let is_page = |element: &Element| self.documents.iter().any(|d| d.element == *element);
+        let mut inside = Vec::new();
+        let mut next = parent(bus, element).await?;
+        while let Some(above) = next {
+            if inside.len() == DEEPEST {
+                return Err(Failure::Broken);
+            }
+            next = if is_page(&above) {
+                None
+            } else {
+                parent(bus, &above).await?
+            };
+            inside.push(above);
+        }
+        let inside = inside.last().is_some_and(is_page).then_some(inside);
+        let known = Known {
+            inside: inside.clone(),
+            looks: HashMap::new(),
+            misses: (0, None),
+            used: now,
+        };
+        self.texts.insert(element.clone(), known);
+        Ok(inside)
+    }
+
+    /// Whether all texts that were located in earlier readings and show in this one can be located
+    /// again. A text that can't makes the whole window unreadable for now.
+    pub async fn finds_known(
+        &mut self,
+        bus: &Bus,
+        desktop: &Desktop,
+        window: &Shown,
+        pieces: &[Piece],
+    ) -> bool {
+        for piece in pieces {
+            let own = self.secrets[0].iter();
+            let own = own.filter(|secret| secret.0 == piece.element);
+            for secret in own.cloned().collect::<Vec<_>>() {
+                let (start, length) = secret.1;
+                let range = start..start + length;
+                self.locate_once(bus, desktop, window, piece, range).await;
+                if self.is_covered {
+                    self.secrets[1].insert(secret);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Where a part of a text really is on screen. All of `window` when the page doesn't confirm
+    /// what Chromium says.
+    pub async fn locate(
+        &mut self,
+        bus: &Bus,
+        desktop: &Desktop,
+        window: &Shown,
+        piece: &Piece,
+        range: Range<usize>,
+    ) -> Option<Vec<Rect>> {
+        let secret = (piece.element.clone(), (range.start, range.len()));
+        self.secrets[1].insert(secret);
+        self.locate_once(bus, desktop, window, piece, range).await
+    }
+
+    async fn locate_once(
+        &mut self,
+        bus: &Bus,
+        desktop: &Desktop,
+        window: &Shown,
+        piece: &Piece,
+        range: Range<usize>,
+    ) -> Option<Vec<Rect>> {
+        let done = (piece.element.clone(), (range.start, range.len()));
+        if let Some(places) = self.located.get(&done) {
+            return Some(places.clone());
+        }
+        let mut still = self.unmoved(desktop, window, piece, done.1);
+        if still.is_none() && self.can_wait(&piece.element, done.1) {
+            let range = range.clone();
+            let places = Part { piece, range }.places(bus, &window.frame).await;
+            still = places.filter(|places| self.was_at(window, &piece.element, done.1, places));
+        }
+        if let Some(places) = still {
+            if let Some(first) = places.first() {
+                let start = corner(first, &window.frame);
+                self.starts[1].insert(done.clone(), start);
+            }
+            self.located.insert(done, places.clone());
+            return Some(places);
+        }
+        let started = Instant::now();
+        let mut places = self.locate_now(bus, desktop, window, piece, range).await?;
+        self.confirming += started.elapsed();
+        if !self.is_covered
+            && let Some(shift) = self.unseen_shift(bus, window, piece, &done, &places).await
+        {
+            // Some animations go a little too far and come back.
+            let reach = f64::from(look::REACH);
+            for place in &mut places {
+                let left = (place.x + shift.min(0.0) - reach).max(window.frame.x);
+                let right = (place.right() + shift.max(0.0) + reach).min(window.frame.right());
+                (place.x, place.w) = (left, right - left);
+            }
+        }
+        self.located.insert(done, places.clone());
+        Some(places)
+    }
+
+    /// How far to the right a text may show that moves sideways, as notifications do, before the
+    /// next reading or, when this is the first that saw it, since the one before. A caller only
+    /// expects that of what scrolls up and down.
+    async fn unseen_shift(
+        &mut self,
+        bus: &Bus,
+        window: &Shown,
+        piece: &Piece,
+        part: &(Element, Span),
+        places: &[Rect],
+    ) -> Option<f64> {
+        let start = corner(places.first()?, &window.frame);
+        let before = self.starts[0].get(part).copied();
+        self.starts[1].insert(part.clone(), start);
+        // It can get faster, or have started a moment ago.
+        let ahead = |shift: f64| 3.0 * shift;
+        let seen = before.and_then(|before| sideways(before, start));
+        if seen.is_some() {
+            return seen.map(ahead);
+        }
+        // Compared with the page, because the window may be moving as well.
+        let page = self.texts.get(&piece.element)?.inside.as_ref()?.last()?;
+        let page_then = self.documents.iter().find(|d| d.element == *page)?.frame;
+        let own = app::extents(bus, &piece.element, false);
+        let (page_now, own) = join(app::extents(bus, page, false), own).await;
+        let (page_now, own) = (page_now.ok()?, own.ok()?);
+        // Only what is inside the window was read.
+        let own = own.intersection(&page_now)?;
+        let read = piece.placement.undone(&piece.frame);
+        let read = read.intersection(&page_then)?;
+        let since_read = sideways(corner(&read, &page_then), corner(&own, &page_now));
+        if before.is_some() {
+            return since_read.map(ahead);
+        }
+        // It may have been missed while something next to it was seen moving.
+        let recent = self.slid.filter(|(at, near, _)| {
+            let near = near.inflated(look::REACH.into());
+            at.elapsed() < SLIDE && (near.y..near.bottom()).contains(&piece.frame.y)
+        });
+        let shift = since_read.or(recent.map(|(.., shift)| shift))?;
+        // It can have come from outside of the window.
+        Some(-shift.signum() * window.frame.w)
+    }
+
+    async fn locate_now(
+        &mut self,
+        bus: &Bus,
+        desktop: &Desktop,
+        window: &Shown,
+        piece: &Piece,
+        range: Range<usize>,
+    ) -> Option<Vec<Rect>> {
+        let key = (range.start, range.len());
+        let is_new = !self.texts.contains_key(&piece.element);
+        let part = Part { piece, range };
+        let inside = match self.around(bus, &piece.element).await {
+            Ok(Some(inside)) => inside,
+            Ok(None) => {
+                // Chromium's own buttons and fields are where they say.
+                let places = app::locate(bus, piece, part.range).await;
+                return Some(places.unwrap_or_else(|| vec![piece.frame]));
+            }
+            Err(_) if bus.has_lost(&piece.element).await => return Some(vec![piece.frame]),
+            Err(_) => {
+                self.is_covered = true;
+                return Some(rows(&window.frame));
+            }
+        };
+        if self.is_hopeless(&piece.element) {
+            self.is_covered = true;
+            return Some(rows(&window.frame));
+        }
+        // For a text that can't be asked about anymore. If it is gone, it was where it was read when
+        // the reading before found it, or when this is the first that saw it.
+        let was_found = self.starts[0].contains_key(&(piece.element.clone(), key));
+        let last_place = async || {
+            if (was_found || is_new) && bus.has_lost(&piece.element).await {
+                vec![piece.frame]
+            } else {
+                rows(&window.frame)
+            }
+        };
+        let Some(mut places) = part.places(bus, &window.frame).await else {
+            return Some(last_place().await);
+        };
+        let mut path: Option<Rect> = None;
+        for _ in 0..ATTEMPTS {
+            // It was in the page when it was read, so it has just been scrolled out.
+            let is_out = places.iter().all(|place| {
+                let place = piece.placement.undone(place);
+                self.page()
+                    .is_some_and(|page| page.intersection(&place).is_none())
+            });
+            if is_out || self.is_covered {
+                return Some(places);
+            }
+            // A label is recognised by its button, since its own place is not known exactly.
+            let seen = if role::is_labelled_beside(piece.role) {
+                vec![piece.frame]
+            } else {
+                places.clone()
+            };
+            let look = desktop.look(window, &seen);
+            let moved = self.moved(
+                (desktop, window),
+                &piece.element,
+                key,
+                &seen,
+                look.as_deref(),
+            );
+            if let Some((right, down)) = moved {
+                return Some(
+                    places
+                        .iter()
+                        .map(|place| place.moved(right, down))
+                        .collect(),
+                );
+            }
+            // What is next to it gets reported again first.
+            self.ask(bus, around(&places, &part)).await;
+            let Some(mut now) = part.places(bus, &window.frame).await else {
+                return Some(last_place().await);
+            };
+            let mut is_shown = false;
+            if now == places {
+                is_shown = self.shows_any(bus, &inside, &part, &places).await;
+                let Some(after) = part.places(bus, &window.frame).await else {
+                    return Some(last_place().await);
+                };
+                now = after;
+            }
+            if now == places {
+                if is_shown {
+                    let same = desktop
+                        .look(window, &seen)
+                        .filter(|now| Some(now) == look.as_ref());
+                    self.remember(bus, window, &piece.element, key, &seen, same)
+                        .await;
+                    return Some(places);
+                }
+                path = None;
+                break;
+            }
+            let all = places.iter().chain(&now).chain(&path).copied();
+            path = all.reduce(|a, b| a.hull(&b));
+            places = now;
+        }
+        // Its place was reported anew each time, so it is only moving.
+        if let Some(path) = path {
+            return Some(rows(&path));
+        }
+        self.lost = true;
+        self.is_covered = true;
+        if let Some(text) = self.texts.get_mut(&piece.element) {
+            text.misses = (text.misses.0 + 1, Some(Instant::now()));
+        }
+        Some(rows(&window.frame))
+    }
+
+    /// Whether an element can't be confirmed however often one asks, as when the page lets the mouse
+    /// through it. Then once in a while is enough.
+    fn is_hopeless(&self, element: &Element) -> bool {
+        const TRIES: u32 = 4;
+        const PAUSE: Duration = Duration::from_secs(1);
+        self.texts.get(element).is_some_and(|text| {
+            let (count, last) = text.misses;
+            count >= TRIES && last.is_some_and(|last| last.elapsed() < PAUSE)
+        })
+    }
+
+    /// Whether the page itself says that a text is where Chromium does.
+    async fn shows_any(
+        &mut self,
+        bus: &Bus,
+        inside: &[Element],
+        part: &Part<'_>,
+        places: &[Rect],
+    ) -> bool {
+        let Some(document) = inside.last() else {
+            return false;
+        };
+        if let Some(ends) = part.ends(bus, inside).await {
+            for point in ends {
+                if !self.shows(bus, document, &part.piece.element, point).await {
+                    return false;
+                }
+            }
+            if let Some(text) = self.texts.get_mut(&part.piece.element) {
+                text.misses = (0, None);
+            }
+            return true;
+        }
+        let started = Instant::now();
+        for point in part.points(bus, places, inside).await {
+            if self.shows(bus, document, &part.piece.element, point).await {
+                if let Some(text) = self.texts.get_mut(&part.piece.element) {
+                    text.misses = (0, None);
+                }
+                return true;
+            }
+            if started.elapsed() >= 2 * PATIENCE {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Whether a field is where Chromium says.
+    pub async fn confirms(
+        &mut self,
+        bus: &Bus,
+        desktop: &Desktop,
+        window: &Shown,
+        piece: &Piece,
+    ) -> bool {
+        let Ok(inside) = self.around(bus, &piece.element).await else {
+            return false;
+        };
+        let Some(document) = inside.as_ref().and_then(|inside| inside.last()) else {
+            return true;
+        };
+        let place = Rect {
+            w: piece.frame.w.min(LARGEST_LOOK.0),
+            h: piece.frame.h.min(LARGEST_LOOK.1),
+            ..piece.frame
+        };
+        let can_wait = self.unmoved(desktop, window, piece, (0, 0)).is_some()
+            || self.can_wait(&piece.element, (0, 0));
+        if can_wait && self.was_at(window, &piece.element, (0, 0), &[place]) {
+            return true;
+        }
+        let look = desktop.look(window, &[place]);
+        let moved = self.moved(
+            (desktop, window),
+            &piece.element,
+            (0, 0),
+            &[place],
+            look.as_deref(),
+        );
+        if moved == Some((0.0, 0.0)) {
+            return true;
+        }
+        let place_there = piece.placement.undone(&place);
+        let inside = EDGE.min(place.w / 2.0);
+        let point = (place_there.x + inside, place_there.y + place_there.h / 2.0);
+        let point = (point.0 as i32, point.1 as i32);
+        if !self.shows(bus, document, &piece.element, point).await {
+            self.lost = true;
+            return false;
+        }
+        let same = desktop
+            .look(window, &[place])
+            .filter(|now| Some(now) == look.as_ref());
+        self.remember(bus, window, &piece.element, (0, 0), &[place], same)
+            .await;
+        true
+    }
+
+    /// Whether the page itself says that this element is what shows at a point inside of it.
+    async fn shows(
+        &mut self,
+        bus: &Bus,
+        document: &Element,
+        element: &Element,
+        point: Point,
+    ) -> bool {
+        let Some(mark) = self.mark(bus, document, element, point).await else {
+            return false;
+        };
+        let started = Instant::now();
+        while started.elapsed() < PATIENCE {
+            let Some(found) = at(bus, document, point).await else {
+                return false;
+            };
+            if found == *element {
+                return true;
+            }
+            if found != mark {
+                return is_inside(bus, found, element).await;
+            }
+            Timer::after(ANSWER / 6).await;
+        }
+        false
+    }
+
+    /// Makes something else than the element the last answer, one that Chromium also gives for
+    /// `point`. Returns what that is.
+    async fn mark(
+        &mut self,
+        bus: &Bus,
+        document: &Element,
+        element: &Element,
+        point: Point,
+    ) -> Option<Element> {
+        const MOST: usize = 4;
+        let known = self.marks.clone().into_iter().rev();
+        for mark in known.filter(|mark| contains(&mark.frame, point)) {
+            let is_shown = |found: &Element| *found == mark.shown;
+            if self
+                .answers(bus, document, mark.point, point, is_shown)
+                .await
+                .is_some()
+            {
+                return Some(mark.shown);
+            }
+            self.marks.retain(|other| other.point != mark.point);
+        }
+        for mark in self.candidates(bus, document, element, point).await {
+            let is_other = |found: &Element| found != element;
+            let Some(shown) = self.answers(bus, document, mark, point, is_other).await else {
+                continue;
+            };
+            // Once more, because that may have been a late answer to an earlier question.
+            let is_shown = |found: &Element| *found == shown;
+            if self
+                .answers(bus, document, mark, point, is_shown)
+                .await
+                .is_none()
+            {
+                continue;
+            }
+            if let Ok(frame) = app::extents(bus, &shown, false).await {
+                if self.marks.len() == MOST {
+                    self.marks.remove(0);
+                }
+                self.marks.push(Mark {
+                    point: mark,
+                    shown: shown.clone(),
+                    frame,
+                });
+            }
+            return Some(shown);
+        }
+        None
+    }
+
+    /// What Chromium gives for `point` once the page was asked about `mark`, if that is as wanted.
+    async fn answers(
+        &self,
+        bus: &Bus,
+        document: &Element,
+        mark: Point,
+        point: Point,
+        is_wanted: impl Fn(&Element) -> bool,
+    ) -> Option<Element> {
+        for wait in [1.5, 3.0, 5.0, 8.0] {
+            join_all([mark; 3].map(|mark| at(bus, document, mark))).await;
+            Timer::after(Duration::from_secs_f64(wait / 1000.0)).await;
+            let found = at(bus, document, point).await.filter(&is_wanted);
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// Points that may show something large behind the element: the edges of everything around it.
+    async fn candidates(
+        &self,
+        bus: &Bus,
+        document: &Element,
+        element: &Element,
+        point: Point,
+    ) -> Vec<Point> {
+        const LEVELS: usize = 12;
+        let frame = self.documents.iter().find(|d| d.element == *document);
+        let corner = frame.map(|d| (d.frame.x as i32 + 1, d.frame.y as i32 + 1));
+        let mut points = Vec::from_iter(corner);
+        let mut above = Some(element.clone());
+        for _ in 0..LEVELS {
+            let Some(at) = above else { break };
+            if let Ok(frame) = app::extents(bus, &at, false).await {
+                let (left, right) = (frame.x as i32, frame.right() as i32);
+                let (top, bottom) = (frame.y as i32, frame.bottom() as i32);
+                points.extend(if at == *element {
+                    [
+                        (left - 3, point.1),
+                        (right + 3, point.1),
+                        (point.0, top - 2),
+                        (point.0, bottom + 2),
+                    ]
+                } else {
+                    [
+                        (left + 1, point.1),
+                        (right - 2, point.1),
+                        (left + 1, top + 1),
+                        (right - 2, bottom - 2),
+                    ]
+                });
+            }
+            if at == *document {
+                break;
+            }
+            above = parent(bus, &at).await.ok().flatten();
+        }
+        points.retain(|&point| self.document_at(point).is_some());
+        points
+    }
+
+    /// Whether these are the places where a part of an element was confirmed to be last.
+    fn was_at(&self, window: &Shown, element: &Element, part: Span, places: &[Rect]) -> bool {
+        let look = self.texts.get(element);
+        let look = look.and_then(|text| text.looks.get(&part));
+        look.is_some_and(|look| look.places == inside_of(window, places))
+    }
+
+    /// Whether it is enough that Chromium still says the same as when this was confirmed. That is so
+    /// for a while when another window is in front of it. Should it come out from there, asking about
+    /// what was painted most likely finds it.
+    fn can_wait(&mut self, element: &Element, part: Span) -> bool {
+        let look = self.texts.get_mut(element);
+        let look = look.and_then(|text| {
+            text.used = Instant::now();
+            text.looks.get_mut(&part)
+        });
+        look.is_some_and(|look| {
+            look.used = Instant::now();
+            look.pictures.is_none()
+                && (look.confirmed.elapsed() < AGAIN || self.confirming > CONFIRM_WITHIN)
+        })
+    }
+
+    /// Where a part of a piece was confirmed to be, if nothing was painted there since and it still
+    /// looks the same.
+    fn unmoved(
+        &mut self,
+        desktop: &Desktop,
+        window: &Shown,
+        piece: &Piece,
+        part: Span,
+    ) -> Option<Vec<Rect>> {
+        let text = self.texts.get_mut(&piece.element)?;
+        let look = text.looks.get_mut(&part)?;
+        // The place of a label is not the one that was looked at.
+        if !look.is_untouched || role::is_labelled_beside(piece.role) {
+            return None;
+        }
+        let places = look.places.iter();
+        let places: Vec<Rect> = places
+            .map(|place| place.moved(window.inner.x, window.inner.y))
+            .collect();
+        if look.pictures.is_some() && desktop.look(window, &places) != look.pictures {
+            return None;
+        }
+        look.is_sure = look.is_clear() && look.since.elapsed() >= SURE_AFTER;
+        (text.used, look.used) = (Instant::now(), Instant::now());
+        Some(places)
+    }
+
+    /// How far from these places a part of the element shows, going by what it looked like before.
+    /// `None` when that says nothing. `there` is what shows right at these places.
+    fn moved(
+        &mut self,
+        (desktop, window): (&Desktop, &Shown),
+        element: &Element,
+        part: Span,
+        places: &[Rect],
+        there: Option<&[Picture]>,
+    ) -> Option<(f64, f64)> {
+        let is_repeated = self.is_repeated(element, part);
+        let look = self.texts.get_mut(element)?.looks.get_mut(&part)?;
+        look.used = Instant::now();
+        let pictures = look.pictures.as_deref()?;
+        let now = inside_of(window, places);
+        let is_known = look.places == now;
+        if is_same(pictures, there?) {
+            // The same text in another row can be what shows here, unless Chromium noticed that the
+            // rows moved.
+            let is_it = look.is_untouched && is_known || look.is_sure && !(is_known && is_repeated);
+            return is_it.then_some((0.0, 0.0));
+        }
+        if !look.is_sure || is_repeated {
+            return None;
+        }
+        // Chromium's places are off while the window moves.
+        let (right, down) = corner(look.places.first()?, now.first()?);
+        let back: Vec<Rect> = places.iter().map(|p| p.moved(right, down)).collect();
+        if inside_of(window, &back) == look.places
+            && is_same(pictures, &desktop.look(window, &back)?)
+        {
+            return Some((right, down));
+        }
+        look::moved(pictures, &desktop.look(window, &look::around(places))?)
+    }
+
+    /// Whether another text that was located looks the same.
+    fn is_repeated(&self, element: &Element, part: Span) -> bool {
+        let own = self.texts.get(element);
+        let Some(own) = own.and_then(|text| text.looks.get(&part)) else {
+            return false;
+        };
+        let looks = self.texts.values().flat_map(|text| text.looks.values());
+        looks.filter(|look| look.pictures == own.pictures).count() > 1
+    }
+
+    /// Notes what a part of an element looks like where it was confirmed to be.
+    async fn remember(
+        &mut self,
+        bus: &Bus,
+        window: &Shown,
+        element: &Element,
+        part: Span,
+        places: &[Rect],
+        pictures: Option<Vec<Picture>>,
+    ) {
+        // While the window moves, the place in it is wrong by how far it went since the reading
+        // began.
+        let mut is_still = false;
+        if let Some((window, then)) = &self.window {
+            is_still = app::extents(bus, window, false).await.ok() == Some(*then);
+        }
+        let Some(text) = self.texts.get_mut(element) else {
+            return;
+        };
+        if !is_still {
+            if let Some(look) = text.looks.get_mut(&part) {
+                look.is_untouched = false;
+            }
+            return;
+        }
+        let now = Instant::now();
+        let before = text.looks.get(&part);
+        let before = before.filter(|before| before.pictures == pictures);
+        let since = before.map_or(now, |before| before.since);
+        let mut look = Look {
+            places: inside_of(window, places),
+            is_untouched: true,
+            confirmed: now,
+            is_sure: false,
+            pictures,
+            since,
+            used: now,
+        };
+        look.is_sure = look.is_clear() && now - since >= SURE_AFTER;
+        text.looks.insert(part, look);
+    }
+
+    /// Takes note of what was painted in the window, given relative to it.
+    pub fn painted(&mut self, parts: &[Rect]) {
+        let all = parts.iter().copied().reduce(|a, b| a.hull(&b));
+        // No text fits into a blinking cursor.
+        let is_large = all.is_some_and(|all| all.w.min(all.h) >= SMALLEST_LETTER.sqrt());
+        let looks = self.texts.values_mut().flat_map(|t| t.looks.values_mut());
+        for look in looks {
+            let is_hit = |place: &Rect| parts.iter().any(|p| p.intersection(place).is_some());
+            // The server says nothing about painting behind another window. But a text that came out
+            // from there was painted somewhere.
+            look.is_untouched &= if look.pictures.is_some() {
+                !look.places.iter().any(is_hit)
+            } else {
+                !is_large
+            };
+        }
+        self.painted.add(parts, Instant::now());
+    }
+}
+
+/// Places on the desktop as places in the window.
+fn inside_of(window: &Shown, places: &[Rect]) -> Vec<Rect> {
+    let places = places.iter();
+    places
+        .map(|place| place.moved(-window.inner.x, -window.inner.y))
+        .collect()
+}
+
+fn is_same(known: &[Picture], there: &[Picture]) -> bool {
+    known.len() == there.len() && known.iter().zip(there).all(|(a, b)| a.matches(b))
+}
+
+impl Part<'_> {
+    /// Where it is on screen according to Chromium, or where the whole text is when that can't say.
+    async fn places(&self, bus: &Bus, window: &Rect) -> Option<Vec<Rect>> {
+        if let Some(places) = app::locate(bus, self.piece, self.range.clone()).await {
+            return Some(places);
+        }
+        if !self.piece.fits_its_frame() {
+            return Some(rows(window));
+        }
+        let mut element = self.piece.element.clone();
+        let mut frame = app::extents(bus, &element, false).await.ok()?;
+        if role::is_labelled_beside(self.piece.role) {
+            // The label has no place of its own. It is inside of what is around both.
+            let own = frame;
+            let letters = self.piece.text.chars().count() as f64;
+            while (frame.w - own.w) * frame.h < SMALLEST_LETTER * letters {
+                element = parent(bus, &element).await.ok()??;
+                frame = app::extents(bus, &element, false).await.ok()?;
+            }
+        }
+        let frame = self.piece.placement.place(&frame);
+        Some(frame.intersection(window).into_iter().collect())
+    }
+
+    /// Points in the first and the last letter of the whole text, when both show. One that moved by
+    /// less than its length still shows at one of them, but not at the other.
+    async fn ends(&self, bus: &Bus, inside: &[Element]) -> Option<[Point; 2]> {
+        let locator = self.piece.locator.as_ref()?;
+        if self.piece.role != role::STATIC {
+            return None;
+        }
+        let frames = inside.iter().map(|outer| app::extents(bus, outer, false));
+        let first = locator.first_letter(bus, self.piece, 0);
+        let last = locator.last_letter(bus, self.piece);
+        let (first, last, frames) = join3(first, last, join_all(frames)).await;
+        let ends = [first?, last?].map(|letter| {
+            let (x, y) = (letter.x + letter.w / 2.0, letter.y + letter.h / 2.0);
+            (x as i32, y as i32)
+        });
+        let shows = |point: &Point| {
+            let mut frames = frames.iter().flatten().filter(|frame| frame.is_usable());
+            frames.all(|frame| contains(frame, *point))
+        };
+        ends.iter().all(shows).then_some(ends)
+    }
+
+    /// Points in it to ask at. For a text, that is where all of it begins, which moves with the
+    /// rest, and where the part begins, in case the beginning doesn't show.
+    async fn points(&self, bus: &Bus, places: &[Rect], inside: &[Element]) -> Vec<Point> {
+        let piece = self.piece;
+        let first = async {
+            let locator = piece.locator.as_ref()?;
+            locator.first_letter(bus, piece, 0).await
+        };
+        let frames = inside.iter().map(|outer| app::extents(bus, outer, false));
+        let own = app::extents(bus, &piece.element, false);
+        let (first, own, frames) = join3(first, own, join_all(frames)).await;
+        let page = frames.last().and_then(|frame| frame.as_ref().ok()).copied();
+
+        let mut spots = Vec::new();
+        if piece.role != role::STATIC {
+            // Chromium says nothing about text inside of a button and the like, only about the
+            // button itself.
+            let frame = own.unwrap_or_default();
+            spots.push(Rect {
+                w: frame.w.min(2.0 * EDGE),
+                ..frame
+            });
+            spots.push(Rect {
+                h: frame.h.min(2.0 * EDGE),
+                ..frame
+            });
+            spots.push(frame);
+        }
+        spots.extend(first);
+        spots.extend(places.first().map(|place| {
+            let place = piece.placement.undone(place);
+            Rect {
+                w: place.w.min(place.h / 2.0),
+                ..place
+            }
+        }));
+        let spots = spots.into_iter().filter_map(|spot| {
+            // Only a part of it can show, at the edge of something that scrolls.
+            let frames = frames.iter().flatten();
+            let visible = frames.fold(spot, |visible, frame| {
+                visible.intersection(frame).unwrap_or(visible)
+            });
+            page.is_none_or(|page| page.intersection(&visible).is_some())
+                .then_some(visible)
+        });
+        let points = spots.map(|spot| (spot.x + spot.w / 2.0, spot.y + spot.h / 2.0));
+        let points: Vec<Point> = points.map(|(x, y)| (x as i32, y as i32)).collect();
+        points
+            .iter()
+            .enumerate()
+            .filter(|(i, point)| !points[..*i].contains(point))
+            .map(|(_, &point)| point)
+            .collect()
+    }
+}
+
+/// Where a place begins inside of another one.
+fn corner(place: &Rect, outer: &Rect) -> (f64, f64) {
+    (place.x - outer.x, place.y - outer.y)
+}
+
+/// How far to the right something moved along its line, if it did by more than rounding. A text in
+/// another line than before has been wrapped or scrolled.
+fn sideways(before: (f64, f64), now: (f64, f64)) -> Option<f64> {
+    let (right, down) = (now.0 - before.0, now.1 - before.1);
+    (right.abs() > 1.5 && down.abs() <= 1.5).then_some(right)
+}
+
+/// An area as rows that each look like a line of text. A caller may not believe that a few letters
+/// take up a whole window.
+pub(super) fn rows(area: &Rect) -> Vec<Rect> {
+    const HIGHEST: f64 = 64.0;
+    let count = (area.h / HIGHEST).ceil().max(1.0);
+    let height = area.h / count;
+    let row = |row: u32| Rect::new(area.x, area.y + f64::from(row) * height, area.w, height);
+    (0..count as u32).map(row).collect()
+}
+
+/// Points right next to these places and in them. What moved a little is still there.
+fn around(places: &[Rect], part: &Part) -> Vec<Point> {
+    let points = places.iter().flat_map(|place| {
+        let place = part.piece.placement.undone(place);
+        let (x, y) = (place.x + place.w / 2.0, place.y + place.h / 2.0);
+        [
+            (place.x - EDGE, y),
+            (place.right() + EDGE, y),
+            (x, place.y - 2.0),
+            (x, place.y - 6.0),
+            (x, place.bottom() + 2.0),
+            (x, place.bottom() + 6.0),
+            (x, y),
+        ]
+    });
+    points.map(|(x, y)| (x as i32, y as i32)).collect()
+}
+
+/// What Chromium says is at a point.
+async fn at(bus: &Bus, document: &Element, (x, y): Point) -> Option<Element> {
+    let found: Reference = bus
+        .call(document, COMPONENT, "GetAccessibleAtPoint", &(x, y, 0u32))
+        .await
+        .ok()?;
+    Element::new(found)
+}
+
+async fn parent(bus: &Bus, element: &Element) -> Result<Option<Element>, Failure> {
+    let above = bus.property(element, ACCESSIBLE, "Parent").await?;
+    Ok(Element::new(above))
+}
+
+/// Whether an element is a part of another one, such as the text in a field.
+async fn is_inside(bus: &Bus, mut element: Element, outer: &Element) -> bool {
+    for _ in 0..4 {
+        let Ok(Some(above)) = parent(bus, &element).await else {
+            break;
+        };
+        if above == *outer {
+            return true;
+        }
+        element = above;
+    }
+    false
+}
+
+fn contains(frame: &Rect, (x, y): Point) -> bool {
+    let (x, y) = (f64::from(x), f64::from(y));
+    (frame.x..frame.right()).contains(&x) && (frame.y..frame.bottom()).contains(&y)
+}

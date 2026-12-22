@@ -1,0 +1,11 @@
+[package]
+name = "pii-guard-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pii-guard-core.workspace = true
+pii-guard-text.workspace = true
+pii-guard-capture.workspace = true

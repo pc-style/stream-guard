@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/pc-style/stream-guard"
+
+[workspace.dependencies]
+pii-guard-core = { path = "crates/core" }
+pii-guard-text = { path = "crates/text" }
+pii-guard-capture = { path = "crates/capture" }
+pii-guard-engine = { path = "crates/engine" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
