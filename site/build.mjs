@@ -17,7 +17,7 @@ const footer = `<footer><nav class="page" aria-label="More">
 const home = read("public/index.html");
 const header = home.match(/<header[^]*?<\/header>/)[0].replace('class="page"', 'class="page doc"');
 
-function page(path, title, description, body) {
+function page(path, title, description, body, picture = "share-home.png", shows = home.match(/og:image:alt" content="([^"]*)"/)[1]) {
   writeFileSync(`dist/${path}.html`, `<!doctype html>
 <html lang="en">
 <head>
@@ -26,11 +26,19 @@ function page(path, title, description, body) {
 <title>${title}</title>
 <meta name="description" content="${description}">
 <link rel="canonical" href="https://stream-guard.pcstyle.dev/${path}">
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <meta name="theme-color" content="#f7f8f9">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="PII Guard">
+<meta property="og:url" content="https://stream-guard.pcstyle.dev/${path}">
 <meta property="og:title" content="${title}">
 <meta property="og:description" content="${description}">
-<meta property="og:image" content="https://stream-guard.pcstyle.dev/og.png">
+<meta property="og:image" content="https://stream-guard.pcstyle.dev/${picture}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="${shows}">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="preload" href="/fonts/madefor.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/style.css">
@@ -65,7 +73,8 @@ writeFileSync("dist/index.html", home.replace("<!-- footer -->", footer));
 
 const film = '<video class="film" controls preload="none" playsinline poster="/video/obs.jpg" src="/video/obs.mp4" aria-label="Setting up PII Guard in OBS"></video>';
 page("obs", "PII Guard in OBS", "Add PII Guard to OBS, check that it covers your private text, and match your sound and camera.",
-  marked.parse(read("../docs/obs.md").replace(/(\w)'(\w)/g, "$1’$2")).replace("</h1>", `</h1>\n${film}`));
+  marked.parse(read("../docs/obs.md").replace(/(\w)'(\w)/g, "$1’$2")).replace("</h1>", `</h1>\n${film}`),
+  "share-obs.png", "An email address typed into a form, and OBS showing the same form with the address covered");
 page("credits", "Credits | PII Guard", "Who made the pictures, icons and fonts on this website.", marked.parse(read("credits.md")));
 
 page("404", "Page not found | PII Guard", "This page does not exist.", '<h1>There is no such page</h1>\n<p><a href="/">Go to the start page</a></p>');
