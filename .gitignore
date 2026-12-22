@@ -4,3 +4,8 @@ dist/
 .codex/
 .vercel/
 .vercel
+
+/target
+site/detector/target
+node_modules
+.wrangler/

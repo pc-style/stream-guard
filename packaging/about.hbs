@@ -1,0 +1,13 @@
+PII Guard is under the MIT licence in the file LICENSE. It contains the work below.
+
+{{#each licenses}}
+==============================================================================
+{{{name}}}
+
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

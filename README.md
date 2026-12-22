@@ -1,71 +1,88 @@
 # PII Guard
 
-PII Guard gives you a delayed, protected screen-sharing preview on macOS. Share the **PII Guard Preview** window instead of your display. If visible Accessibility text matches an email, phone number, payment card, PESEL, IP address, or custom phrase, the preview turns black immediately.
+PII Guard covers the private parts of your screen while you stream or share it. Viewers get a copy that is 2 seconds late, with emails, card numbers, keys, passwords and your own phrases covered. It runs on your computer and sends nothing anywhere.
 
-Everything runs locally. PII Guard uses ScreenCaptureKit for the delayed preview and Accessibility for text detection. It doesn't use OCR or send screen contents anywhere.
+Use the app on its own, or add PII Guard as a source in OBS.
+
+**[Try the demo](https://stream-guard.pcstyle.dev)** · **[OBS guide](docs/obs.md)** · **[Downloads](https://github.com/pc-style/stream-guard/releases/latest)**
 
 > [!IMPORTANT]
-> **Status: beta.** Detection is limited to text that apps expose through macOS Accessibility. Treat the preview's safety status—not the presence of the app—as the condition for sharing. The current compatibility target is macOS 13 or newer with Swift 6.1 tooling.
+> PII Guard is a beta. It lowers the risk of showing something private, but it can't promise to catch everything. Read [what it can miss](#what-it-can-miss), and check the apps you use before you go live.
 
 ## Install
 
-PII Guard isn't Developer ID signed or notarized, so it has to be built and ad-hoc signed locally. You only need macOS 13 or newer and Xcode Command Line Tools, not full Xcode.
-
-There is no tagged release yet. Download the installer from an immutable commit, verify its SHA-256 digest, and make it build that same commit:
+macOS 13 or newer, and Linux (x64, X11):
 
 ```sh
-REF=aae8d32bca238625ad05ee72e9251e0ff222ddc3
-EXPECTED=ace8212e4606fb922638362075cd526fb2b9c42dbe579a78c54072739c5e0088
-SCRIPT="$(mktemp -t pii-guard-install)"
-curl -fsSL "https://raw.githubusercontent.com/pc-style/stream-guard/$REF/install.sh" -o "$SCRIPT"
-printf '%s  %s\n' "$EXPECTED" "$SCRIPT" | shasum -a 256 -c -
-PII_GUARD_REF="$REF" bash "$SCRIPT"
-rm -f "$SCRIPT"
+curl -fsSL https://install.pcstyle.dev/stream-guard.sh | bash
 ```
 
-The installer verifies the requested 40-character source commit after fetching it, builds and checks the app bundle, and replaces an existing installation with rollback protection. The checksum covers the installer script; there are no signed release artifacts yet. Review and update both `REF` and `EXPECTED` deliberately when upgrading.
+Windows (x64), in PowerShell:
 
-The app is installed at `/Applications/PII Guard.app`. On first launch, use **Open Privacy Settings** until Accessibility and Screen Recording both show as allowed, then start the protected preview. If permission stays stuck after reinstalling, remove older PII Guard entries from both privacy lists and open the app again.
+```powershell
+irm https://raw.githubusercontent.com/pc-style/stream-guard/main/install.ps1 | iex
+```
 
-## Use it
+The installer checks the download, keeps your old version until the new one is in place, and adds the OBS plugin if you have OBS. PII Guard isn't signed by Apple or Microsoft. If you download the files with a browser instead, the [release notes](https://github.com/pc-style/stream-guard/releases/latest) explain the warnings you will see.
 
-1. Open PII Guard and grant both permissions.
-2. Start the protected preview; the default tuning is suitable for normal use.
-3. Wait until both the controls and preview say the preview is safe to share.
-4. Share the **PII Guard Preview** window in Zoom, Meet, OBS, or another streaming app.
+On a Mac, PII Guard needs two permissions: Accessibility, to find private text, and Screen Recording, to make the covered picture.
 
-Delay, resolution, frame rate, detection rules, clearance mode, and editable custom phrases remain available under **Show advanced settings**. Closing the controls does not close or hide the preview.
+To see how well it works with the apps you have open, run `pii-guard doctor`.
 
-The app can record the protected delayed preview to MP4. Recordings are saved wherever you choose in the save dialog.
+## How it works
+
+Apps describe the text in their windows to screen readers. PII Guard reads the same description, looks for private text in it, and asks the app where that text is on screen. The delay gives it time to do this for each picture before anyone sees that picture.
+
+When it can't check something, it covers it. A window whose text can't be read is covered whole, and so is the whole picture when a check takes too long. [How PII Guard works](docs/architecture.md) has the details.
+
+## What it can miss
+
+These can still show in the picture that viewers get:
+
+- Text inside photos and videos, and inside small drawings that a web page makes itself.
+- Names, street addresses, and passwords or codes with nothing next to them that says what they are. Add the ones that matter as phrases.
+- The beginning of something you type slowly, until there is enough of it to recognise. In a test with 0.2 seconds per key, four letters of an email address showed for 0.7 seconds.
+- A secret that a code editor colours in several pieces, until you have typed all of it.
+- Text that flashes up for less than about a tenth of a second. While an app is slow to answer, that can be up to a second.
+- Text in an app that takes more than half a second to report that it moved.
+- With the shortest delay of one second, parts of a secret while a page scrolls fast. In a test, two letters showed for one frame in 180 scrolls. With two seconds, none did.
+- Text that a web page in Chrome, Edge or a similar browser swaps in without an animation, such as the next slide of a simple carousel.
+- On Linux, text that such a page moves and then removes again before its place was checked.
+- On a Mac, text that such a page slides out from behind another window, until it is checked again. That takes a few seconds, or longer when many secrets are behind that window or the page answers slowly. In 216 tries, with 42 addresses there, it was always covered.
+- On a Mac, text that ignores the mouse and that such a page slides out from behind another window of the same browser.
+- On Windows, any text that such a page slides to another place. The cover can stay behind.
+- On Windows, previews of files in File Explorer, and what an overlay shows that lies over most of the screen and lets clicks through.
+- In Firefox on Linux, text in a code editor or terminal that is part of a web page.
+
+It doesn't change what you say or what your camera sees.
+
+The Windows version has only been through automated tests so far, not through real streams. Check every app you want to show before you rely on it.
+
+## The command line
+
+| Command | What it does |
+| --- | --- |
+| `pii-guard doctor` | Checks permissions, displays, and whether the text of each open app can be read |
+| `pii-guard run --record video.mp4` | Protects a display without a window, and records the result |
+| `pii-guard phrases add` | Adds your own word or phrase to hide |
+| `pii-guard check --stdin` | Looks for private text in what you pipe in |
+
+The app, the command line and the OBS source share the same settings.
 
 ## Build from source
 
+You need [Rust](https://rustup.rs). On x86-64, install [NASM](https://www.nasm.us) too, or recording will be slow.
+
 ```sh
-git clone https://github.com/pc-style/stream-guard.git
-cd stream-guard
-./scripts/test.sh
-swift run PIIGuardVerifier
+cargo test --workspace
+cargo run --release -p pii-guard-app
 ./scripts/package.sh
 ```
 
-`scripts/test.sh` runs `swift test`, adding the framework search path and rpaths the Command Line Tools need for Swift Testing. With full Xcode selected it is equivalent to plain `swift test`.
+`scripts/package.sh` puts a package for your system in `dist/`. `crates/leaktest` moves secrets around in a real browser and reports every frame that shows one. [How to run it](docs/architecture.md#the-leak-test)
 
-The packaged app is written to `dist/PII Guard.app`. The companion CLI is written to `dist/pii-guard` and supports `status`, `start`, `stop`, `permission`, `check <text>`, and `check --stdin`. Prefer stdin for sensitive values so they do not appear in shell history or process arguments:
+The website is in `site/`. `npm run build` there puts it together, and `npm run deploy` publishes it to Cloudflare.
 
-```sh
-printf '%s' 'private text' | dist/pii-guard check --stdin
-```
+## License
 
-## Privacy
-
-The app processes capture frames and Accessibility text on your Mac. It has no analytics, accounts, cloud processing, OCR, or remote API calls. Custom phrases stay in local macOS preferences. Optional MP4 recordings contain the protected delayed preview and are written only to the location you choose.
-
-PII Guard blacks out the entire preview when a match or inconclusive scan occurs; it does not redact individual regions. Apps that don't expose readable Accessibility text are treated as unsupported, so check the status shown in the app before sharing. The project does not guarantee that every sensitive value will match a detector.
-
-## Provenance and license
-
-The repository retains its original `stream-guard` name; the current app and command-line tool are named **PII Guard**. This is the canonical implementation and has no successor. The source is available under the [MIT license](LICENSE).
-
-## Website
-
-The launch site is plain HTML, CSS, and JavaScript at the repository root. Vercel can deploy it without a build command. Unlike the app, the website loads third-party font and animation assets in the browser.
+[MIT](LICENSE). The website and videos also use other people's work, listed in the [credits](https://stream-guard.pcstyle.dev/credits). Versions before 2.0 were a Swift app for macOS only, and are in the Git history.

@@ -1,0 +1,25 @@
+//! Finding private text and covering it in delayed frames. See `docs/architecture.md`.
+
+mod buffer;
+mod config;
+mod cover;
+mod detect;
+mod frame;
+mod geometry;
+mod paint;
+mod reading;
+mod scan;
+mod timeline;
+
+pub use buffer::DelayBuffer;
+pub use config::{Config, DuplicatePhrase, OnSecret};
+pub use cover::{Cover, CoverReason, CoverSet, SeenWindow};
+pub use detect::{Detector, Found, Kind};
+pub use frame::Frame;
+pub use geometry::Rect;
+pub use paint::{paint_all, paint_covers};
+pub use reading::{
+    Content, ReadError, ReadRequest, Reading, Run, RunId, TextReader, Unreadable, WindowReading,
+};
+pub use scan::Scanner;
+pub use timeline::{Timeline, Verdict};

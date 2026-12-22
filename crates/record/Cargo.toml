@@ -1,0 +1,17 @@
+[package]
+name = "pii-guard-record"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pii-guard-core.workspace = true
+fast_image_resize = { version = "6.2", features = ["rayon"] }
+# Built from C++ source. On x86-64 this looks for NASM, and is half as fast if it is missing.
+openh264-sys2 = "0.9"
+rayon = "1.12"
+
+[dev-dependencies]
+openh264 = "0.9"
+re_mp4 = "0.6"
