@@ -656,7 +656,8 @@ struct Step {
     votes: usize,
     /// Whether most of them did, and no other movement explains as much.
     agreed: bool,
-    /// Whether both readings saw this secret in the same element, so this is where it went.
+    /// Whether both readings saw this secret in the same element with the same text, so this is
+    /// where it went.
     same_element: bool,
     /// The same, or both saw it only once in the window. Then there is nothing to mix it up with, but
     /// it can be a new copy in place of the old one.

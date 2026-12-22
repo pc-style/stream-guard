@@ -2,8 +2,7 @@
 //! server.
 
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::RandomState},
-    hash::BuildHasher,
+    collections::{BTreeMap, HashMap},
     mem,
     ops::Range,
     process, thread,
@@ -78,7 +77,6 @@ pub(crate) fn reader() -> Result<Box<dyn TextReader>, ReadError> {
         painted: Painted::default(),
         elements: HashMap::new(),
         last_element: 0,
-        texts: RandomState::new(),
     }))
 }
 
@@ -139,11 +137,9 @@ struct Reader {
     shown: Vec<Shown>,
     checks: Checks,
     painted: Painted,
-    /// The numbers of the elements in the latest reading, each with a hash of its text, and the last
-    /// one that was given out.
-    elements: HashMap<(Element, u64), u64>,
+    /// The numbers of the elements in the latest reading, and the last one that was given out.
+    elements: HashMap<Element, u64>,
     last_element: u64,
-    texts: RandomState,
 }
 
 struct Shown {
@@ -292,14 +288,18 @@ impl TextReader for Reader {
                 // It showed there when it was read. The next reading knows that it is gone.
                 places = places.filter(|places| !places.is_empty());
             } else if piece.frame != read_at {
-                places = match (places, locate(piece)) {
-                    (None, Some(now)) if now.is_empty() => None,
-                    // A part of it went behind another window, but it showed when it was read.
-                    (Some(before), Some(now)) if now.len() < before.len() => {
-                        Some([now, before].concat())
+                // The page has scrolled meanwhile. Frames can show the text at both places and in
+                // between.
+                places = Some(match (places, locate(piece)) {
+                    (Some(before), Some(now)) if before.len() == now.len() => {
+                        before.iter().zip(&now).map(|(a, b)| a.hull(b)).collect()
                     }
-                    (_, now) => now,
-                };
+                    (before, now) => {
+                        let before = before.unwrap_or_else(|| vec![read_at]);
+                        let now = now.unwrap_or_else(|| vec![piece.frame]);
+                        [before, now].concat()
+                    }
+                });
             }
         }
         let frame = &window.frame;
@@ -391,13 +391,12 @@ impl Reader {
     }
 
     /// Numbers the pieces of a window. `elements` holds the numbers from the reading before.
-    fn runs(&mut self, pieces: Vec<Piece>, elements: &HashMap<(Element, u64), u64>) -> Vec<Run> {
+    fn runs(&mut self, pieces: Vec<Piece>, elements: &HashMap<Element, u64>) -> Vec<Run> {
         let window = self.shown.len();
         pieces
             .into_iter()
             .map(|piece| {
-                let text = self.texts.hash_one(&piece.text);
-                let number = self.elements.entry((piece.element.clone(), text));
+                let number = self.elements.entry(piece.element.clone());
                 let number = *number.or_insert_with_key(|element| {
                     elements.get(element).copied().unwrap_or_else(|| {
                         self.last_element += 1;

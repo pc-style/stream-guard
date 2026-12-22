@@ -279,8 +279,12 @@ impl Checks {
                         let check = self.confirms_control(page, &control, front, limits);
                         let mut check = check.unwrap_or(Check::Lost);
                         // The page can have scrolled while the control was checked.
-                        if check == Check::There && matches!(piece.follow(limits), Now::Away) {
-                            check = Check::Away;
+                        if check == Check::There {
+                            check = match piece.follow(limits) {
+                                Now::Same | Now::Moved => Check::There,
+                                Now::Away => Check::Away,
+                                Now::Unknown => Check::Lost,
+                            };
                         }
                         if check == Check::There && is_whole {
                             self.remember(page, &piece.element, piece.frame, front);
@@ -293,7 +297,7 @@ impl Checks {
                 match notices(page, point, tries, limits, || piece.follow(limits)) {
                     Now::Moved => {}
                     Now::Away => return Check::Away,
-                    Now::Same => return Check::Lost,
+                    Now::Same | Now::Unknown => return Check::Lost,
                 }
             }
         }
@@ -341,7 +345,7 @@ impl Checks {
                 match notices(page, point, tries, limits, follow) {
                     Now::Moved => {}
                     Now::Away => return Ok(Check::Away),
-                    Now::Same => return Ok(Check::Lost),
+                    Now::Same | Now::Unknown => return Ok(Check::Lost),
                 }
             }
         }
@@ -441,20 +445,21 @@ pub(super) enum Now {
     Moved,
     /// Out of view.
     Away,
+    /// It doesn't say.
+    Unknown,
 }
 
 impl Now {
     /// Looks where an element is now, and changes `frame` to that while it is in view.
     pub(super) fn of(element: &Element, page: &Page, frame: &mut Rect, limits: Limits) -> Self {
         let Ok(look) = Look::at(element, limits) else {
-            return Self::Same;
+            return Self::Unknown;
         };
         let Some(now) = look.frame else {
-            // Without an answer it can be anywhere.
             return if look.is_nowhere {
                 Self::Away
             } else {
-                Self::Same
+                Self::Unknown
             };
         };
         let shown = now.intersection(&page.frame);
@@ -485,7 +490,7 @@ fn notices(
     loop {
         let now = follow();
         let is_over = started.elapsed() >= NOTICES;
-        if !matches!(now, Now::Same) || is_over || at(page, point, limits).is_err() {
+        if !matches!(now, Now::Same | Now::Unknown) || is_over || at(page, point, limits).is_err() {
             return now;
         }
         thread::sleep(ANSWER / 6);

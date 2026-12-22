@@ -61,6 +61,8 @@ struct Typing {
 }
 
 struct Line {
+    /// Stands for its element and everything else in there.
+    place: Option<u64>,
     /// Where its first letter is. `None` when nobody asked or the app can't say.
     start: Option<Rect>,
     covers: Vec<Cover>,
@@ -362,10 +364,23 @@ impl WindowScan<'_> {
                 covered.filter(|(part, _)| part.start < range.end && range.start < part.end);
             let covers = covered.flat_map(|(_, covers)| &self.covers[covers.clone()]);
             let covers: Vec<Cover> = covers.cloned().collect();
-            // The corner of a text field stays where it is while the lines in it scroll.
+            let Run { element, text, .. } = &self.runs[run];
+            let rest = (&text[..range.start], &text[range.end..]);
+            let place = element.map(|element| self.keys.hash_one((element, rest)));
+            // The corner of a text field stays where it is while the lines in it scroll, and letters
+            // can go on to the next row while the line is typed.
             let is_here = |old: &&Line| {
-                let starts = old.start.zip(start);
-                starts.is_some_and(|(a, b)| (a.x - b.x).abs() <= 1.0 && (a.y - b.y).abs() <= 1.0)
+                let Some((before, now)) = old.start.zip(start) else {
+                    return false;
+                };
+                let is_beside = |c: &Cover| {
+                    c.rect.y <= now.y && c.rect.bottom() >= now.bottom() && c.rect.h < 2.0 * now.h
+                };
+                place.is_some()
+                    && old.place == place
+                    && (before.x - now.x).abs() <= 1.0
+                    && (before.y - now.y).abs() <= 1.0
+                    && old.covers.iter().chain(&covers).all(is_beside)
             };
             if let Some(old) = line.edited.and_then(|hash| same(hash).find(is_here)) {
                 self.edited
@@ -378,7 +393,11 @@ impl WindowScan<'_> {
                 let shortened: Vec<_> = shortened.collect();
                 self.typing.shortened.extend(shortened);
             }
-            let line = Line { start, covers };
+            let line = Line {
+                place,
+                start,
+                covers,
+            };
             self.typing.lines.entry(hash).or_default().push(line);
         }
     }
@@ -689,21 +708,23 @@ impl WindowScan<'_> {
         let outside = |rect: &Rect| frame.is_usable() && rect.intersection(&frame).is_none();
         let is_known = rects.as_ref().is_some_and(|r| !r.iter().any(outside));
         let mut rects = rects.unwrap_or_default();
-        let element = usable_or(frame, usable_or(self.window.frame, EVERYWHERE));
+        let around = usable_or(frame, usable_or(self.window.frame, EVERYWHERE));
         if !is_known {
-            rects.push(element);
+            rects.push(around);
         }
         let key = self.keys.hash_one((self.window.id, kind, secret));
+        let Run { element, text, .. } = &self.runs[run];
+        let whole = element.map(|element| self.keys.hash_one((element, text)));
         let cover = |rect| Cover {
             rect: grown(rect),
             reason: CoverReason::Secret(kind),
             window: self.window.id,
             app: self.window.app.clone(),
             key,
-            element: self.runs[run].element,
+            element: whole,
         };
         if rects.is_empty() {
-            self.out_of_view.push(cover(element));
+            self.out_of_view.push(cover(around));
         }
         let first = self.covers.len();
         self.covers.extend(rects.into_iter().map(cover));
@@ -1920,6 +1941,15 @@ mod tests {
             (line(0.0, "To ada@example.com"), line(40.0, "To ada")),
             (field(0.0, "Call +48 60"), field(40.0, "Call +48 601")),
             (field(40.0, "To ada@example.com"), field(0.0, "To ada")),
+            // Another row of a list took the place of the first one.
+            (
+                line(0.0, "To ada"),
+                line(0.0, "To ada@example.com").element(8),
+            ),
+            (
+                line(0.0, "Hi\nTo ada"),
+                line(0.0, "Ada\nTo ada@example.com"),
+            ),
             // Nobody checked where these are.
             (unsure("Call +48 60"), unsure("Call +48 601")),
             // Nobody typed these.
@@ -1937,6 +1967,27 @@ mod tests {
     }
 
     #[test]
+    fn what_went_on_to_the_next_row_was_not_edited_in_its_place() {
+        let edited = |row: f64| {
+            let mut scanner = Scanner::new();
+            let detector = Detector::new(&Kind::ALL.into(), &[]);
+            let mut edited = 0;
+            for text in ["Some text ada", "Some text ada@example.com"] {
+                let screen = Screen::default().text(0.0, 0.0, text).element(7);
+                let window = window(1, WINDOW, Content::Text(screen.runs));
+                let mut locate = |_, range: Range<usize>| {
+                    let y = if range.start == 0 { 0.0 } else { row };
+                    Some(vec![text_rect(0.0, y, &text[range])])
+                };
+                let set = scanner.scan(&reading(vec![window]), &detector, &mut locate);
+                edited = set.edited.len();
+            }
+            edited
+        };
+        assert_eq!((edited(0.0), edited(16.0)), (1, 0));
+    }
+
+    #[test]
     fn a_line_can_be_typed_on_after_a_break() {
         let mut scanner = Scanner::new();
         let mut edited = |text: &str| {
@@ -1951,12 +2002,15 @@ mod tests {
     fn an_element_with_two_copies_does_not_say_which_one_a_cover_is_for() {
         let elements = |text: &str| {
             let covers = Screen::default().text(0.0, 0.0, text).element(7).covers();
-            covers.iter().map(|c| c.element).collect::<Vec<_>>()
+            covers
+                .iter()
+                .map(|c| c.element.is_some())
+                .collect::<Vec<_>>()
         };
-        assert_eq!(elements("To ada@example.com"), [Some(7)]);
+        assert_eq!(elements("To ada@example.com"), [true]);
         assert_eq!(
             elements("From ada@example.com to ada@example.com"),
-            [None, None]
+            [false, false]
         );
         // One of them is scrolled out of view.
         let mut asked = 0;

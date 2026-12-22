@@ -3,7 +3,6 @@
 use std::{
     collections::HashMap,
     env,
-    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     ops::Range,
     process,
     time::{Duration, Instant},
@@ -426,11 +425,6 @@ impl Reader {
             .chain(pieces)
             .map(|(text, frame, password, label, piece)| {
                 let id = RunId(self.pieces.len() as u32);
-                // Always starts the same, so an element keeps its number.
-                let number = |piece: &Piece| {
-                    BuildHasherDefault::<DefaultHasher>::default().hash_one((&piece.element, &text))
-                };
-                let element = piece.as_ref().map(number);
                 self.pieces.push(piece.map(|piece| Source {
                     window: window.shown(),
                     piece,
@@ -441,7 +435,7 @@ impl Reader {
                     frame,
                     password,
                     label,
-                    element,
+                    element: None,
                 }
             })
             .collect()

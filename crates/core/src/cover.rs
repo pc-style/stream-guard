@@ -13,8 +13,8 @@ pub struct Cover {
     /// The same for the same secret in the same window across readings, so its cover can follow
     /// it. A keyed hash, so the secret can't be recovered from it.
     pub key: u64,
-    /// The element that shows the secret, as [`Run::element`](crate::Run::element). `None` when it
-    /// holds the secret more than once, because then it doesn't say which one this is.
+    /// Stands for the element that shows the secret and all of its text. `None` when nobody knows, or
+    /// when that text holds the secret more than once and doesn't say which one this is.
     pub element: Option<u64>,
 }
 

@@ -87,9 +87,8 @@ pub struct Run {
     pub password: bool,
     /// What the app calls this field, such as "API key".
     pub label: Option<String>,
-    /// A number for this element with this text. It had the same one in the reading before if it said
-    /// the same then. `None` when the reader can't tell elements apart, or doesn't check with the app
-    /// that they are where it says.
+    /// A number that the element had in the reading before as well, and no other element. `None` when
+    /// the reader can't tell, or when `locate` takes the word of the app for where something is.
     pub element: Option<u64>,
 }
 
