@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    Content, Cover, CoverReason, CoverSet, Detector, Drift, Found, Kind, Reading, Rect, Run, RunId,
+    Content, Cover, CoverReason, CoverSet, Detector, Found, Kind, Reading, Rect, Run, RunId,
     SeenWindow, Unreadable, WindowReading,
 };
 
@@ -132,7 +132,7 @@ impl Scanner {
             covers,
             out_of_view,
             edited,
-            strayed: Vec::new(),
+            moved: Vec::new(),
         }
     }
 
@@ -152,30 +152,6 @@ impl Scanner {
             key: self.keys.hash_one((window.id, "window")),
             element: None,
         }));
-    }
-}
-
-impl CoverSet {
-    /// Adds the places where the secrets of some windows went after `reading`.
-    pub fn stray(&mut self, reading: &Reading, drifts: &[Drift]) {
-        for (depth, window) in reading.windows.iter().enumerate() {
-            let Some(drift) = drifts.iter().find(|drift| drift.window == window.id) else {
-                continue;
-            };
-            // What was behind other windows only shows where these end.
-            let visible = visible_parts(window, &reading.windows[..depth]);
-            let all = [usable_or(window.frame, EVERYWHERE)];
-            for (secrets, parts) in [(&self.covers, &all[..]), (&self.out_of_view, &visible)] {
-                for cover in secrets.iter().filter(|cover| cover.window == window.id) {
-                    let way = drift.applied(&cover.rect);
-                    let parts = parts.iter().filter_map(|part| part.intersection(&way));
-                    self.strayed.extend(parts.map(|rect| Cover {
-                        rect,
-                        ..cover.clone()
-                    }));
-                }
-            }
-        }
     }
 }
 
@@ -2016,40 +1992,6 @@ mod tests {
             edited
         };
         assert_eq!((edited(0.0), edited(16.0)), (1, 0));
-    }
-
-    #[test]
-    fn covers_where_a_secret_strayed_as_far_as_it_showed_there() {
-        let mut drift = Drift {
-            window: 1,
-            ..Drift::default()
-        };
-        // First cut off at the top of the page, then further down than it was read.
-        let read = Rect::new(0.0, 300.0, 120.0, 16.0);
-        drift.add(&read, &Rect::new(0.0, 100.0, 120.0, 6.0));
-        drift.add(&read, &Rect::new(0.0, 340.0, 120.0, 16.0));
-        assert_eq!((drift.up, drift.down), (210.0, 40.0));
-        assert_eq!((drift.left, drift.right), (0.0, 0.0));
-
-        // Two windows are in front of it, one above the other, with a gap at 200 to 220.
-        let screen = Screen::default().text(0.0, 300.0, "ada@example.com");
-        let front = |id: u64, y: f64, h: f64| {
-            let note = Screen::default().text(500.0, y, "A note").runs;
-            window(id, Rect::new(0.0, y, 1000.0, h), Content::Text(note))
-        };
-        let page = window(1, WINDOW, Content::Text(screen.runs));
-        let reading = reading(vec![front(2, 0.0, 200.0), front(3, 220.0, 580.0), page]);
-        let detector = Detector::new(&Kind::ALL.into(), &[]);
-        let mut set = Scanner::new().scan(&reading, &detector, &mut |_, _| Some(vec![]));
-        assert_eq!((set.covers.len(), set.out_of_view.len()), (0, 1));
-        set.stray(&reading, &[drift]);
-        let rows = set.strayed.iter().map(|c| (c.rect.y, c.rect.bottom()));
-        assert_eq!(rows.collect::<Vec<_>>(), [(200.0, 220.0)]);
-
-        // Once it is out of view, nobody knows how far the others went.
-        drift.add_gone(&read, &Rect::new(0.0, 100.0, 120.0, 1.0));
-        assert!(drift.applied(&read).y < WINDOW.y);
-        assert_eq!((drift.down, drift.left, drift.right), (40.0, 0.0, 0.0));
     }
 
     #[test]

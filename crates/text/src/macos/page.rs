@@ -342,18 +342,23 @@ impl Checks {
                     break;
                 }
                 tries += 1;
+                // The text has to go along as far, or it can be anywhere.
+                let mut goes_along = true;
                 let follow = || {
+                    let before = (frame, piece.whole);
                     let now = Now::of(control, page, &mut frame, limits);
-                    if !matches!(now, Now::Moved | Now::Away) {
-                        return now;
+                    if matches!(now, Now::Moved | Now::Away) {
+                        goes_along &= piece.follow(limits) == now
+                            && before.1.zip(piece.whole).is_some_and(|(from, to)| {
+                                let ways = before.0.ways_to(&frame).into_iter();
+                                let mut ways = ways.zip(from.ways_to(&to));
+                                ways.all(|(control, text)| control <= text + 1.0)
+                            });
                     }
-                    // The text has to go along, or it can be anywhere.
-                    match piece.follow(limits) {
-                        Now::Moved | Now::Away => now,
-                        Now::Same | Now::Unknown => Now::Unknown,
-                    }
+                    now
                 };
                 match notices(page, point, tries, limits, follow) {
+                    _ if !goes_along => return Ok(Check::Lost),
                     Now::Moved => {}
                     Now::Away => return Ok(Check::Away),
                     Now::Same | Now::Unknown => return Ok(Check::Lost),

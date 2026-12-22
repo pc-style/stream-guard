@@ -397,7 +397,7 @@ fn a_reading_that_is_only_just_late_enough_does_not_check_a_frame() {
             covers: Vec::new(),
             out_of_view: Vec::new(),
             edited: Vec::new(),
-            strayed: Vec::new(),
+            moved: Vec::new(),
         });
         rig.read(time, HARMLESS);
     }

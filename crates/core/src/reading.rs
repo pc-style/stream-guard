@@ -17,61 +17,25 @@ pub trait TextReader {
     /// Where `range` of a run from the latest reading sits on screen, one rectangle per line. None
     /// at all when it doesn't show, because it is scrolled away or behind another window.
     /// `None` when the app can't say, or when the text changed since it was read. The frame of the
-    /// whole window when the text may be somewhere else than its element.
+    /// whole window when the text may be somewhere else than its element. When the text has moved
+    /// and [`Self::moved`] says so, this is the place where it was read.
     fn locate(&mut self, run: RunId, range: Range<usize>) -> Option<Vec<Rect>>;
 
-    /// How far the text in some windows went after the latest reading, as far as `locate` noticed.
-    /// `locate` itself gives the places where the text was read.
-    fn drifts(&self) -> Vec<Drift> {
+    /// What moved after the latest reading, as far as `locate` noticed.
+    fn moved(&self) -> Vec<Moved> {
         Vec::new()
     }
 }
 
-/// How far text in a window went in each direction. Never negative.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Drift {
+/// A text that wasn't where it was read any more when it was located.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moved {
     /// The [`WindowReading::id`].
     pub window: u64,
-    pub left: f64,
-    pub right: f64,
-    pub up: f64,
-    pub down: f64,
-}
-
-impl Drift {
-    /// Notes that something went from one place to another. Browsers cut off what is out of view, so
-    /// the side that went furthest counts.
-    pub fn add(&mut self, from: &Rect, to: &Rect) {
-        let across = [to.x - from.x, to.right() - from.right()];
-        let down = [to.y - from.y, to.bottom() - from.bottom()];
-        self.left = across.iter().fold(self.left, |most, by| most.max(-by));
-        self.right = across.into_iter().fold(self.right, f64::max);
-        self.up = down.iter().fold(self.up, |most, by| most.max(-by));
-        self.down = down.into_iter().fold(self.down, f64::max);
-    }
-
-    /// Notes that something went out of view at `to`, so how far the text around it went is unknown.
-    pub fn add_gone(&mut self, from: &Rect, to: &Rect) {
-        // Further than any window is large.
-        const FAR: f64 = 100_000.0;
-        let mut way = Self::default();
-        way.add(from, to);
-        let far = |by: f64| if by > 0.0 { FAR } else { 0.0 };
-        self.left = self.left.max(far(way.left));
-        self.right = self.right.max(far(way.right));
-        self.up = self.up.max(far(way.up));
-        self.down = self.down.max(far(way.down));
-    }
-
-    /// Everywhere that something at `rect` may have gone.
-    pub fn applied(&self, rect: &Rect) -> Rect {
-        Rect::new(
-            rect.x - self.left,
-            rect.y - self.up,
-            rect.w + self.left + self.right,
-            rect.h + self.up + self.down,
-        )
-    }
+    pub from: Rect,
+    pub to: Rect,
+    /// Whether it was out of view by then, so it may have gone further than `to`.
+    pub gone: bool,
 }
 
 #[derive(Clone, Debug)]

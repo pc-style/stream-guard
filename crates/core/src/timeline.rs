@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Cover, CoverReason, CoverSet, Rect, SeenWindow};
+use crate::{Cover, CoverReason, CoverSet, Moved, Rect, SeenWindow};
 
 /// How far a secret may have scrolled when nothing says how far. Larger than any desktop.
 const ANY_DISTANCE: f64 = 100_000.0;
@@ -83,8 +83,7 @@ struct Entry {
     windows: Vec<SeenWindow>,
     covers: Vec<Cover>,
     out_of_view: Vec<Cover>,
-    /// Where the covers may have gone after this reading, until the next one.
-    strayed: Vec<Cover>,
+    moved: Vec<Moved>,
     /// How far each cover moved since the reading before. Zero when that is only a guess.
     shifts: Vec<Shift>,
     /// Everywhere the covers of this reading and the one before may have been between the two.
@@ -114,14 +113,15 @@ impl Timeline {
             shifts: vec![Shift::default(); covers.len()],
             covers,
             out_of_view: set.out_of_view,
-            paths: set.strayed.clone(),
-            strayed: set.strayed,
+            moved: set.moved,
+            paths: Vec::new(),
             arrivals: Vec::new(),
             unsure: Vec::new(),
         };
         // The first reading has nothing to be compared with, and no frame before it is checked.
         if let Some(before) = self.readings.back() {
             entry.compare(before, &set.edited);
+            entry.go_on(before);
         }
         for turn in self.follow(&entry) {
             // It may have turned at any time since it was first seen where it turned.
@@ -153,10 +153,7 @@ impl Timeline {
         };
         let settled = first_from(captured + PLACES_BEHIND);
 
-        let Entry {
-            covers, strayed, ..
-        } = &self.readings[before];
-        let mut covers = [covers.as_slice(), strayed].concat();
+        let mut covers = self.readings[before].covers.clone();
         let last = settled.unwrap_or(self.readings.len() - 1);
         if settled.is_none() {
             // A secret may have moved without any reading knowing. One that is missing from the
@@ -407,6 +404,63 @@ impl Entry {
         }
     }
 
+    /// Looks at the windows in which something moved while the secrets of `before` were located.
+    ///
+    /// When this reading sees the same secrets at least as far away, they only went on, and the
+    /// paths from one reading to the other lead along there. Otherwise the window has turned round.
+    /// Nothing says how far it went, or what came into view there, so all of it is covered.
+    fn go_on(&mut self, before: &Entry) {
+        let windows: HashSet<u64> = before.moved.iter().map(|moved| moved.window).collect();
+        for window in windows {
+            let secrets = |entry: &Entry| -> Vec<Cover> {
+                let all = entry.covers.iter().chain(&entry.out_of_view);
+                let here = all.filter(|c| c.window == window && !is_window(c));
+                here.filter(|c| c.rect.is_usable()).cloned().collect()
+            };
+            let old = secrets(before);
+            let Some(example) = old.first() else { continue };
+            let mut shifts: Vec<Option<Shift>> = vec![None; old.len()];
+            for step in pair(&old, &secrets(self)).into_iter().flatten() {
+                shifts[step.from] = (step.agreed || step.only_copy).then_some(step.shift);
+            }
+            let known = shifts.iter().flatten().copied();
+            let furthest = known.max_by(|a, b| a.length().total_cmp(&b.length()));
+
+            let moved = || before.moved.iter().filter(|moved| moved.window == window);
+            let went_on = |shift: Shift, moved: &Moved| {
+                let ways = moved.from.ways_to(&moved.to).into_iter();
+                ways.zip(shift.ways())
+                    .all(|(seen, went)| seen <= went + 1.0)
+            };
+            let confirmed = furthest.filter(|&furthest| {
+                moved().all(|moved| {
+                    let is_it = |c: &Cover| c.rect.intersection(&moved.from).is_some();
+                    let own = old.iter().zip(&shifts).filter(|(c, _)| is_it(c));
+                    // One that is in view again after it was gone has come back.
+                    let mut own = own.filter_map(|(_, shift)| *shift);
+                    went_on(furthest, moved) && own.all(|s| !moved.gone && went_on(s, moved))
+                })
+            });
+            let Some(furthest) = confirmed else {
+                self.unsure.push(example.clone());
+                continue;
+            };
+
+            let frames = [&before.windows, &self.windows].map(|w| frame_of(w, window));
+            let room = frames.into_iter().flatten().reduce(|a, b| a.hull(&b));
+            // These may have shown on the way.
+            let hidden = old.iter().zip(&shifts);
+            let hidden = hidden.filter(|(cover, _)| before.out_of_view.contains(cover));
+            for (cover, shift) in hidden {
+                let to = shift.unwrap_or(furthest).applied(&cover.rect);
+                self.paths.push(Cover {
+                    rect: within(cover.rect.hull(&to), room, cover.rect),
+                    ..cover.clone()
+                });
+            }
+        }
+    }
+
     /// Covers how far this reading's paths may have gone past a turn.
     fn stretch(&mut self, turn: &Turn) {
         let inside = |cover: &&mut Cover| cover.window == turn.window;
@@ -641,6 +695,11 @@ impl Shift {
     /// Whether this is no more than rounding.
     fn is_still(self) -> bool {
         self.0.abs() <= 1.0 && self.1.abs() <= 1.0
+    }
+
+    /// How far this is left, right, up and down.
+    fn ways(self) -> [f64; 4] {
+        [-self.0, self.0, -self.1, self.1].map(|by| by.max(0.0))
     }
 
     fn is_along(self, other: Self) -> bool {
@@ -953,7 +1012,7 @@ mod tests {
                 covers: covers.to_vec(),
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
-                strayed: Vec::new(),
+                moved: Vec::new(),
             });
         }
         timeline
@@ -1068,7 +1127,7 @@ mod tests {
                 covers: vec![cover],
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
-                strayed: Vec::new(),
+                moved: Vec::new(),
             });
         }
         timeline
@@ -1318,7 +1377,7 @@ mod tests {
                 covers: vec![secret(1, 50.0, y), secret(2, 50.0, y + 30.0)],
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
-                strayed: Vec::new(),
+                moved: Vec::new(),
             });
         }
         timeline
@@ -1502,7 +1561,7 @@ mod tests {
                     covers: covers.into_iter().collect(),
                     out_of_view: Vec::new(),
                     edited: Vec::new(),
-                    strayed: Vec::new(),
+                    moved: Vec::new(),
                 });
             }
             Slow(zero, timeline)
@@ -1563,7 +1622,7 @@ mod tests {
                 covers: Vec::new(),
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
-                strayed: Vec::new(),
+                moved: Vec::new(),
             });
         }
         let at = |time| timeline.windows(zero + ms(time))[0].id;
@@ -1623,7 +1682,7 @@ mod tests {
                     covers: Vec::new(),
                     out_of_view: vec![secret(1, 50.0, 100.0)],
                     edited: Vec::new(),
-                    strayed: Vec::new(),
+                    moved: Vec::new(),
                 });
             }
             rects(&timeline, zero + ms(1200))
@@ -1720,35 +1779,107 @@ mod tests {
         ));
     }
 
-    /// The page went up and came back while a reading was located, so all readings say the same.
-    #[test]
-    fn where_a_secret_strayed_during_a_reading_is_covered() {
+    /// What is covered in a frame from right after a reading that located secret 1 at `seen`. `read` and `next` are the covers of that reading and the next one, and
+    /// what was out of view.
+    fn after_a_move(read: [&[Cover]; 2], seen: f64, gone: bool, next: [&[Cover]; 2]) -> Vec<Rect> {
         let zero = Instant::now();
+        let from = read.concat().iter().find(|c| c.key == 1).unwrap().rect;
+        let moved = Moved {
+            window: 1,
+            from,
+            to: Rect { y: seen, ..from },
+            gone,
+        };
         let mut timeline = Timeline::new();
-        for started in [0, 1000, 2000, 3000] {
-            let strayed = secret(1, 50.0, 200.0);
+        for started in [0, 500, 1000, 1100, 1700] {
+            let [covers, out_of_view] = if started > 1000 { next } else { read };
             timeline.push(CoverSet {
                 started: zero + ms(started),
                 asked: zero + ms(started),
-                finished: zero + ms(started + 100),
-                windows: vec![seen(1, Rect::new(0.0, 0.0, 800.0, 600.0))],
-                covers: vec![secret(1, 50.0, 300.0)],
-                out_of_view: Vec::new(),
+                finished: zero + ms(started + 40),
+                windows: vec![seen_here(1)],
+                covers: covers.to_vec(),
+                out_of_view: out_of_view.to_vec(),
                 edited: Vec::new(),
-                strayed: (started == 1000).then_some(strayed).into_iter().collect(),
+                moved: Vec::from_iter((started == 1000).then_some(moved)),
             });
         }
-        let is_covered = |time: u64| {
-            hides(
-                &rects(&timeline, zero + ms(time)),
-                secret(1, 50.0, 200.0).rect,
-            )
-        };
-        // The next reading starts at 2000, and counts alone for frames after 2200.
+        rects(&timeline, zero + ms(1050))
+    }
+
+    const HERE: Rect = Rect::new(0.0, 0.0, 800.0, 600.0);
+
+    fn seen_here(id: u64) -> SeenWindow {
+        seen(id, HERE)
+    }
+
+    /// Its element is known.
+    fn followed(key: u64, x: f64, y: f64) -> Cover {
+        Cover {
+            element: Some(key),
+            ..secret(key, x, y)
+        }
+    }
+
+    #[test]
+    fn a_page_that_moved_on_after_a_reading_is_covered_only_along_the_way() {
+        let read = [followed(1, 50.0, 300.0)];
+        let next = [followed(1, 50.0, 150.0)];
         assert_eq!(
-            [1000, 1300, 1900, 2300].map(is_covered),
-            [true, true, true, false]
+            after_a_move([&read, &[]], 200.0, false, [&next, &[]]),
+            [Rect::new(50.0, 150.0, 100.0, 166.0)]
         );
+    }
+
+    /// Something that no reading listed may have come into view at the bottom.
+    #[test]
+    fn a_page_that_came_back_after_a_reading_is_covered() {
+        let a = |y: f64| followed(1, 50.0, y);
+        let b = |y: f64| followed(2, 300.0, y);
+        for (seen, next) in [
+            (200.0, vec![a(300.0)]),
+            (200.0, vec![a(250.0)]),
+            (200.0, vec![a(400.0)]),
+            (200.0, vec![]),
+            // The rest of the window isn't in the same list.
+            (200.0, vec![a(300.0), b(350.0)]),
+            (200.0, vec![b(500.0)]),
+        ] {
+            let covers = after_a_move([&[a(300.0), b(500.0)], &[]], seen, false, [&next, &[]]);
+            assert!(hides(&covers, HERE), "{next:?}");
+        }
+    }
+
+    #[test]
+    fn a_secret_that_went_out_of_view_after_a_reading_says_little_about_the_rest() {
+        let read = [followed(1, 50.0, 30.0), followed(2, 300.0, 500.0)];
+        let covers = |next: &[Cover]| after_a_move([&read, &[]], 5.0, true, [next, &[]]);
+        let below = Rect::new(400.0, 520.0, 400.0, 80.0);
+        assert!(!touches(&covers(&[followed(2, 300.0, 300.0)]), below));
+        assert!(hides(&covers(&[followed(2, 300.0, 500.0)]), HERE));
+        // It is back, so the page has turned round.
+        let back = [followed(1, 50.0, 4.0), followed(2, 300.0, 474.0)];
+        assert!(hides(&covers(&back), HERE));
+    }
+
+    /// Both places are behind another window, but not everything between them.
+    #[test]
+    fn a_hidden_secret_that_moved_on_is_covered_along_the_way() {
+        let secrets = |by: f64| {
+            [
+                followed(2, 300.0, 500.0 - by),
+                followed(1, 50.0, 300.0 - by),
+            ]
+        };
+        let (read, next) = (secrets(0.0), secrets(150.0));
+        let covers = after_a_move(
+            [&read[..1], &read[1..]],
+            290.0,
+            false,
+            [&next[..1], &next[1..]],
+        );
+        assert!(hides(&covers, Rect::new(50.0, 150.0, 100.0, 166.0)));
+        assert!(!hides(&covers, HERE));
     }
 
     /// The first letters that look like a secret turn up as suddenly as a message that slides in.
@@ -1774,7 +1905,7 @@ mod tests {
                         covers: covers.clone(),
                         out_of_view: Vec::new(),
                         edited: edited.to_vec(),
-                        strayed: Vec::new(),
+                        moved: Vec::new(),
                     });
                 }
                 rects(&timeline, zero + ms(900))

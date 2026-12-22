@@ -18,7 +18,7 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFType};
 use objc2_core_graphics::{kCGDockWindowLevel, kCGStatusWindowLevel};
 use objc2_foundation::{NSURL, ns_string};
 use pii_guard_core::{
-    Content, Drift, ReadError, ReadRequest, Reading, Rect, Run, RunId, TextReader, Unreadable,
+    Content, Moved, ReadError, ReadRequest, Reading, Rect, Run, RunId, TextReader, Unreadable,
     WindowReading,
 };
 
@@ -152,7 +152,7 @@ struct Shown {
     floating_own: Vec<Rect>,
     /// Whether something in it isn't where its app says. Then nothing else in it is believed.
     lost: bool,
-    drift: Drift,
+    moved: Vec<Moved>,
 }
 
 struct Watched {
@@ -234,10 +234,7 @@ impl TextReader for Reader {
                 behind_own: window.behind_own,
                 floating_own: window.floating_own,
                 lost: false,
-                drift: Drift {
-                    window: window.id.into(),
-                    ..Drift::default()
-                },
+                moved: Vec::new(),
             });
         }
         Ok(Reading {
@@ -262,7 +259,7 @@ impl TextReader for Reader {
         let mut places = if is_hidden {
             Some(Vec::new())
         } else {
-            piece.locate(range, &window.behind, limits)
+            piece.locate(range.clone(), &window.behind, limits)
         };
         if let Some(page) = &piece.page {
             let front = Front {
@@ -287,15 +284,18 @@ impl TextReader for Reader {
                 return Some(vec![window.frame]);
             }
             if let Some(from) = piece.whole.filter(|_| !now.trail.is_empty()) {
-                for (to, in_view) in &now.trail {
-                    if *in_view {
-                        window.drift.add(&from, to);
-                    } else {
-                        window.drift.add_gone(&from, to);
-                    }
+                if !is_hidden {
+                    // The first answer can be for any place on the way.
+                    places = now.locate_at(&from, range, &window.behind, limits);
                 }
-                // It showed when it was read, even if it had left that place when it was located.
-                places = places.filter(|places| is_hidden || !places.is_empty());
+                let id = window.id.into();
+                let moved = now.trail.iter().map(|&(to, in_view)| Moved {
+                    window: id,
+                    from,
+                    to,
+                    gone: !in_view,
+                });
+                window.moved.extend(moved);
             }
         }
         let frame = &window.frame;
@@ -310,13 +310,9 @@ impl TextReader for Reader {
         places
     }
 
-    fn drifts(&self) -> Vec<Drift> {
-        let drifts = self.shown.iter().map(|window| window.drift);
-        let still = |window| Drift {
-            window,
-            ..Drift::default()
-        };
-        drifts.filter(|d| *d != still(d.window)).collect()
+    fn moved(&self) -> Vec<Moved> {
+        let windows = self.shown.iter();
+        windows.flat_map(|window| &window.moved).copied().collect()
     }
 }
 

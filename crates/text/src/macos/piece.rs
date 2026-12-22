@@ -109,6 +109,36 @@ impl Piece {
         now
     }
 
+    /// The same as [`Self::locate`] for something that moves, but where it was when the element was
+    /// at `from`. `None` also when that isn't clear.
+    pub(super) fn locate_at(
+        &mut self,
+        from: &Rect,
+        range: Range<usize>,
+        front: &[Rect],
+        limits: Limits,
+    ) -> Option<Vec<Rect>> {
+        const TRIES: usize = 3;
+        for _ in 0..TRIES {
+            let places = self.locate(range.clone(), &[], limits);
+            match self.follow(limits) {
+                Now::Moved => continue,
+                Now::Same => {}
+                Now::Away | Now::Unknown => return None,
+            }
+            let now = self.whole?;
+            // Another part of it is out of view, and nothing says how much on which side.
+            if (now.w - from.w).abs() > 1.0 || (now.h - from.h).abs() > 1.0 {
+                return None;
+            }
+            let back = |place: Rect| place.moved(from.x - now.x, from.y - now.y);
+            let mut places: Vec<Rect> = places?.into_iter().map(back).collect();
+            places.retain(|place| !front.iter().any(|window| hides(window, place)));
+            return Some(places);
+        }
+        None
+    }
+
     /// Where the first letter of the whole text sits, or the last one.
     pub(super) fn end(&self, last: bool, limits: Limits) -> Option<Rect> {
         // What is at a space around the text can be something else.
