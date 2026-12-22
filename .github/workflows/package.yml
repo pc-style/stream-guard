@@ -1,0 +1,80 @@
+# Builds the package for each system and tries the installers with it.
+name: Package
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: windows-x64
+            os: windows-2025
+          - package: macos-arm64
+            os: macos-15
+          - package: macos-x64
+            os: macos-15-intel
+          # What is built on Debian 12 runs from glibc 2.35 on, which Ubuntu 22.04 has. Built on
+          # Ubuntu 24.04, it would print a warning about glibc at every start on older systems.
+          - package: linux-x64
+            os: ubuntu-24.04
+            container: rust:1-bookworm
+    name: ${{ matrix.package }}
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    steps:
+      # The shell scripts don't run with Windows line endings.
+      - name: Keep line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # With NASM, the MP4 encoder is built with assembly and is up to three times faster.
+      - name: Install NASM on Linux
+        if: runner.os == 'Linux'
+        run: apt-get update && apt-get install -y nasm
+      - name: Install NASM on Intel Macs
+        if: matrix.package == 'macos-x64'
+        run: brew install nasm
+      - name: Install NASM on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm --yes --no-progress
+          "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
+
+      # A release is built from scratch, so that nothing from an earlier run ends up in it.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          key: ${{ matrix.package }}
+      - name: Build the package
+        shell: bash
+        run: ./scripts/package.sh
+
+      - name: Try install.sh
+        if: runner.os != 'Windows'
+        run: ./packaging/test-install.sh dist/pii-guard-${{ matrix.package }}.tar.gz
+      - name: Try install.ps1 with PowerShell 7
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/test-install.ps1 dist/pii-guard-windows-x64.zip
+      - name: Try install.ps1 with Windows PowerShell
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./packaging/test-install.ps1 dist/pii-guard-windows-x64.zip
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.package }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
