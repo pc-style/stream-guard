@@ -78,18 +78,16 @@ pub(crate) fn reader() -> Result<Box<dyn TextReader>, ReadError> {
 }
 
 /// Since macOS 27.3, the permission can be for some apps only. This asks about all of them. Older
-/// versions ignore the question.
+/// versions ignore the target.
 pub(crate) fn has_permission() -> bool {
     let target = CFString::from_static_str("AXTrustedCheckOptionTargetBundleIdentifier");
     let everyone = CFString::from_static_str("*");
-    is_trusted(&target, &everyone)
+    is_trusted(false, &[(&target, &everyone)])
 }
 
 /// The system shows its question only once for each app, so this also opens the settings.
 pub(crate) fn request_permission() {
-    // SAFETY: a constant of the system.
-    let prompt = unsafe { kAXTrustedCheckOptionPrompt };
-    if is_trusted(prompt, CFBoolean::new(true)) && has_permission() {
+    if is_trusted(true, &[]) && has_permission() {
         return;
     }
     autoreleasepool(|_| {
@@ -111,10 +109,18 @@ fn is_allowed() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
-fn is_trusted(option: &CFString, value: &CFType) -> bool {
-    let options = CFDictionary::<CFString, CFType>::from_slices(&[option], &[value]);
+/// `prompt` says whether macOS may ask the user.
+fn is_trusted(prompt: bool, others: &[(&CFString, &CFType)]) -> bool {
+    // SAFETY: a constant of the system.
+    let mut names = vec![unsafe { kAXTrustedCheckOptionPrompt }];
+    let mut values: Vec<&CFType> = vec![CFBoolean::new(prompt)];
+    for (name, value) in others {
+        names.push(name);
+        values.push(value);
+    }
+    let options = CFDictionary::<CFString, CFType>::from_slices(&names, &values);
     // SAFETY: the dictionary holds options with values of the types they need. Unknown ones are
-    // ignored.
+    // ignored. Without the permission, macOS 15 and 26 crash when there is no `prompt`.
     unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) }
 }
 

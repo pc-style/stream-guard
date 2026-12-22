@@ -2,6 +2,10 @@
 
 Notable changes are documented here.
 
+## 2.0.1
+
+- On macOS versions before 27, the app and `pii-guard doctor` crashed until they had the Accessibility permission.
+
 ## 2.0.0
 
 - PII Guard is now written in Rust and runs on Windows and Linux (X11) as well as macOS.
