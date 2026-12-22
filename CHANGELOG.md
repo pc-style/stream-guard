@@ -1,8 +1,19 @@
 # Changelog
 
-Notable changes are documented here. This project has not published a tagged release yet.
+Notable changes are documented here.
 
-## Unreleased
+## 2.0.0
+
+- PII Guard is now written in Rust and runs on Windows and Linux (X11) as well as macOS.
+- It covers each secret where it is. Before, the whole picture turned black.
+- Added a source for OBS.
+- Added detection of bank accounts, API keys, tokens, private keys and passwords.
+- Windows whose text can't be read are covered whole.
+- Added `pii-guard doctor`, which checks every open app, and `pii-guard run`.
+- Installing no longer needs Xcode tools, because there are ready-made packages.
+- Settings from version 1 are not carried over. Add your phrases again.
+
+## 1.0.0 (never released)
 
 - Mark the project beta and document Accessibility-only detection, trust boundaries, compatibility, and failure modes.
 - Add immutable, checksummed source-install guidance.

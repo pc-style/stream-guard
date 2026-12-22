@@ -1,0 +1,120 @@
+# How PII Guard works
+
+PII Guard shows a delayed copy of the screen with private text covered. The delay gives it time to read the screen after each frame was captured and before anyone sees that frame.
+
+## One frame, start to finish
+
+1. `capture` grabs a frame and stamps it with the time it was captured.
+2. The frame waits in the delay buffer.
+3. Meanwhile `text` keeps reading the visible windows through the system's accessibility interface. Each reading records when it started and finished.
+4. `core` looks for secrets in the reading and asks the reader where each one sits on screen. The result is a set of covers for that reading.
+5. When the frame's delay is over, the timeline combines the covers of the readings around the moment it was captured. If a secret moved between two of them, the cover spans both positions and everything in between.
+6. The covers are painted into the frame, and the frame goes to the preview, the recording or OBS.
+
+## Which readings count for a frame
+
+An app doesn't change its text and its picture at the same moment, so the readings right before and after a frame are not enough. A frame gets the covers of:
+
+| Reading | Reason |
+| --- | --- |
+| The last one that finished more than 100 ms before the frame | Text can change before its picture. Chrome was up to 31 ms early, and a compositor adds a refresh or two. |
+| Every one after that, up to the first that started at least 160 ms after the frame | Text can also change after its picture. Chromium sends changed text at most every 150 ms. |
+| Those up to the first that started at least 520 ms after the frame, for positions | Chromium sends positions at most every 500 ms while a page scrolls. If there is no reading that late when the frame's delay is over, the windows with secrets are covered, also when a secret is scrolled away, because it may be coming into view. |
+| Every later one that finds a secret for the first time, for the place where it is | It may have been typed there, and its beginning was visible before it was recognised. |
+
+Without a reading that is certainly older and one that is certainly newer, the whole picture is covered.
+
+All of this has to fit into the delay, together with a reading that had already begun when the frame needed one. The engine gives each reading as much time as that leaves: 221 ms with a delay of one second, which is the shortest, and 513 ms with two seconds. That counts on 160 ms after the frame, not on the 520 ms for positions. So while an app takes nearly that long, its windows with secrets are often covered whole. Counting on 520 ms would leave 101 ms and 393 ms, and every window that takes longer to read would be covered, also without a secret.
+
+## Following a secret
+
+A cover belongs to a window, and only covers of the same window are compared. What scrolls moves together, so when a secret is on screen several times, the movement that explains most of the covers in the window decides which copy is which.
+
+- **It appeared or vanished, and nothing says how far it moved.** Two covers span the window for the frames between the two readings: one from top to bottom, because pages scroll, and one from side to side, because messages slide in. When something else in the window moved along one of these ways only, the other is left out.
+- **It moved on right after it appeared.** Nothing says how fast it was, so it is covered in the same two ways.
+- **It turned round.** A dragged window or a scrolled page can go further than any reading saw and come back. How far follows from its speed before and after, and the cover reaches that far. When a page turns, text can also come into view at its edge and leave again unread, so that edge of the window is covered as well.
+- **Everything covered in a window was replaced.** A long, fast scroll can pass secrets that no reading saw. The whole window is covered for the frames between the two readings, and up to 520 ms before the second, because positions can be that late.
+- **The window couldn't be read for a while.** Positions from before that were never confirmed, so the whole window is covered from 520 ms earlier until it can be read again. If its secrets are then where they were, only they are covered in the frames before.
+
+The rule about replaced covers needs something to be covered before and after. A secret that is on screen only between two readings of a window without any other secrets is not noticed.
+
+## Typing
+
+A secret that is being typed is on screen long before it is complete. The delay helps only when it is recognised in time, so the scanner looks for beginnings in what is being typed: an address from its `@` on, a card number from its fifth digit, a phone number or a bank account after a few digits, a key from the first letter after its prefix. What is typed into a field labelled "Your email", "Phone number" or similar counts from the second letter.
+
+The same text is often no secret when nobody types it, such as the `deploy@host` of a shell's prompt. So these rules apply only to a line that was in the reading before with a few letters less. The scanner keeps hashes of the lines for that, never the text. Something that was typed counts as finished when other text follows it or typing goes on in another line.
+
+A beginning that says nothing about itself stays visible once the delay is over. With two seconds, that is what was typed more than about 1.8 seconds before the text could be recognised. Measured with made-up secrets in a field that doesn't say what it is for: at 110 ms per key nothing was visible. At 200 ms the first 4 letters of a long address were, for 0.7 seconds. At 300 ms it was 7 letters of the address, 2 of a key and 1 of a card number without spaces or a bank account. A longer delay moves this limit.
+
+## When something can't be checked, it is covered
+
+| What happened | What is covered |
+| --- | --- |
+| A secret was found and located | The secret |
+| A secret was found, but the app can't say where in the text it is | The whole text element |
+| A secret was found, but its element may have moved without the app noticing, or finding out where the secrets are took too long | That window |
+| A secret was found, but no reading started late enough to know its position in the frame | That window |
+| A window has no readable text, is still loading its text, or took too long | That window |
+| No complete reading started after the frame was captured | The whole picture |
+
+An empty or non-finite rectangle means the position is unknown. It never means there is nothing to cover. Only no rectangle at all means that, when a reader knows that the text is scrolled away or behind another window.
+
+## Crates
+
+| Crate | Owns |
+| --- | --- |
+| `core` | Rectangles, detection, covers, timeline, delay buffer, painting, settings. No system calls except reading and writing the settings file. |
+| `text` | Reading window text on macOS, Windows and Linux |
+| `capture` | Grabbing frames on macOS, Windows and Linux |
+| `engine` | Running the steps above and reporting the current state |
+| `record` | Writing protected frames to MP4 |
+| `app` | The desktop app |
+| `obs` | The OBS source, which runs the engine inside OBS |
+| `cli` | The `pii-guard` command |
+| `leaktest` | Counting the frames in which a secret can be read, on a real desktop |
+
+The OBS plugin is a source rather than a filter. It captures the screen itself, so the unprotected picture never enters the OBS scene, and screen positions need no translation.
+
+## The leak test
+
+`leaktest` runs the engine and Chrome on a desktop of their own and plays scenes with made-up secrets: scrolling, typing, dragging a window, a tooltip, two tabs. The page reports where each letter of each secret is, and draws a marker that names the report. So the test knows for every output frame which letters it must not show, and compares it with an unprotected picture of the same moment. It counts:
+
+- frames in which a letter can be read, and for how long
+- the share of the picture that is covered
+
+One scene has no secrets and must stay uncovered. With `--unprotected`, the test checks that it notices every secret itself.
+
+On Linux, `crates/leaktest/linux.sh --chrome <path>` starts a desktop of its own and takes about three minutes. On macOS the test uses your desktop, so close everything else first. The Chrome window has to fit on the display:
+
+```sh
+cargo run --release -p pii-guard-leaktest -- \
+  --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  -- --window-position=20,40 --window-size=1220,680
+```
+
+On macOS the "canvas" scene fails. Chrome says what is written on a small canvas on Linux, but not on macOS.
+
+## Text that a web page moves
+
+When a page moves something with a CSS `transform`, Chromium draws it in the new place and goes on reporting the old one. Asking what is at a point makes the page look at its real layout, and report the place of what it finds there again. The macOS and Linux readers use that twice:
+
+- Before a reading, they ask at points in the parts of the window that were painted. On Linux the X server says which those are. On macOS the engine finds them by comparing captured frames. One round of points can miss a line of text, so the next readings ask there again, at other points, for a second.
+- When they locate a secret, they ask at the first and the last letter of its text. If the page doesn't show the text there, the whole window is covered until it is found. That also goes for text whose reported place is behind another window, because it may have moved into view. On macOS, texts that are completely behind another app's window only have to be confirmed once. After that they are checked in turns, four in each reading, because there can be hundreds of them. With 40 of them, the next turn comes after ten readings, which is two to three seconds. With 200 it takes 50 readings, which can be more than ten seconds. Until then, only the points asked before each reading find one that slides into view. In a test with 42 addresses behind a window and a moving picture next to them, all 216 notifications that slid out from there were covered, 144 of them with text that ignores the mouse.
+
+Only the thing at the point is reported again, and not the box around it. So when a page moves a box that is completely filled by what is in it, and nothing else changes, the reader can't tell. Text that lets the mouse through can't be confirmed either, so a secret in it covers the whole window. On macOS Chrome can't say what is behind another of its own windows. A text with both ends behind one covers the whole window, but a text that is completely behind it counts as hidden. Covering the window for that too would hide every Chrome window that has an address behind another one. So a text can be missed when a page slides it out from behind such a window and it lets the mouse through.
+
+On Linux, a text can be gone before it was located. Then the place where it was read has to do. Covering the window each time would hide it whenever a list of suggestions changes. So a text can be missed when a page moves it and removes it right after.
+
+## See-through windows and the desktop
+
+When a window can't be read, its cover leaves out what lies behind a window with readable text. Readers say in which parts of a window nothing behind it can show, and only those count. On Linux many apps leave out their rounded corners or a strip along the edge, so a cover can show there. Readers also mark parts of the desktop, such as panels and the dock. Those are read and covered like everything else, but left out of the list of windows that comes with each frame. When all of the desktop has to be covered, the cover leaves out what lies behind other windows. The cover of an app's window doesn't. So when a position can be late, the whole frame of a window with secrets is covered, also where another window is in front of it.
+
+## Coordinates and text ranges
+
+Desktop rectangles use the units the system reports window positions in: points on macOS, physical pixels on Windows and X11. The origin is the top left and y grows downwards. Every frame carries the desktop rectangle it shows, which is enough to convert to pixels.
+
+Text ranges are UTF-8 byte ranges on character boundaries. Each platform reader converts them to the units its system expects.
+
+## Secrets stay out of memory and logs
+
+Covers carry a kind, an app name and a keyed hash. They never carry the secret, and neither do logs or error messages.
