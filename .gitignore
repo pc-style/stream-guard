@@ -8,3 +8,4 @@ dist/
 /target
 site/detector/target
 node_modules
+.wrangler/

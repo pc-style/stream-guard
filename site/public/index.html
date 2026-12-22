@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PII Guard covers the private parts of your screen</title>
+<meta name="description" content="Share or stream your screen with emails, card numbers, keys and passwords covered. Runs on your own computer, on its own or as a source in OBS. Free and open source.">
+<link rel="canonical" href="https://stream-guard.pcstyle.dev/">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#f7f8f9">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="PII Guard">
+<meta property="og:url" content="https://stream-guard.pcstyle.dev/">
+<meta property="og:title" content="PII Guard covers the private parts of your screen">
+<meta property="og:description" content="Viewers get your screen 2 seconds late, with emails, card numbers, keys and passwords covered.">
+<meta property="og:image" content="https://stream-guard.pcstyle.dev/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A live stream of someone's desktop, with an email address and a card number covered">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preload" href="/fonts/madefor.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+<script src="/demo.js" type="module"></script>
+</head>
+<body>
+<svg class="sprite">
+ <symbol id="i-min" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+ <symbol id="i-max" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/></symbol>
+ <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+</svg>
+
+<header class="page">
+ <a class="name" href="/"><svg viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="7" fill="#1f2937"/><rect x="6" y="7" width="8" height="2.4" rx="1.2" fill="#fff"/><rect x="6" y="11.6" width="14" height="6.6" rx="1.8" fill="#a4afc3"/></svg>PII Guard</a>
+</header>
+
+<main>
+ <div class="page top">
+  <h1>Covers the private&nbsp;parts of your screen</h1>
+  <div class="get">
+   <p>Viewers get your screen 2 seconds late, with emails, card numbers, keys and passwords covered.</p>
+   <div>
+    <a class="btn go" id="get" href="#install"><svg class="lu" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" x2="12" y1="15" y2="3" /></svg><span>Get PII Guard</span></a>
+    <a class="btn gh" href="https://github.com/pc-style/stream-guard"><svg class="lu solid" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>GitHub</a>
+   </div>
+   <small>Free beta for Windows, macOS, Linux and <a href="/obs">OBS</a>.</small>
+  </div>
+ </div>
+
+ <div class="page stage" id="stage">
+  <section class="live" aria-label="Your stream">
+   <div class="player" id="player">
+    <div class="desk" aria-hidden="true">
+     <div class="win calc">
+      <div class="tb"><img src="/img/libreoffice-calc.svg" width="16" height="16" alt=""><b>faktury-2026.ods</b><span class="wc"><svg class="lu"><use href="#i-min"/></svg><svg class="lu"><use href="#i-max"/></svg><svg class="lu"><use href="#i-x"/></svg></span></div>
+      <div class="fx"><span>C7</span><div>84,00</div></div>
+      <table>
+       <tr><th></th><th>A</th><th>B</th><th>C</th></tr>
+       <tr><th>1</th><td><b>Klient</b></td><td><b>Konto</b></td><td><b>Kwota</b></td></tr>
+       <tr><th>2</th><td>Kwiaciarnia Źdźbło</td><td><i class="cov">00000000000000000</i></td><td>1 240,00</td></tr>
+       <tr><th>3</th><td>Piekarnia Świt</td><td><i class="cov">00000000000000000</i></td><td>385,50</td></tr>
+       <tr><th>4</th><td>Studio Pętla</td><td><i class="cov">00000000000000000</i></td><td>2 900,00</td></tr>
+       <tr><th>5</th><td>Łódź Dźwięku</td><td><i class="cov">00000000000000000</i></td><td>610,00</td></tr>
+       <tr><th>6</th><td>Paweł Święcicki</td><td><i class="cov">00000000000000000</i></td><td>210,00</td></tr>
+       <tr><th>7</th><td>Małgorzata Ćwik</td><td>gotówka</td><td class="cur">84,00</td></tr>
+       <tr><th>8</th><td></td><td></td><td></td></tr>
+       <tr><th>9</th><td><b>Razem</b></td><td></td><td><b>5 429,50</b></td></tr>
+       <tr><th>10</th><td></td><td></td><td></td></tr>
+      </table>
+     </div>
+     <div class="win ed" id="s-ed">
+      <div class="tabs"><span class="on" data-t="note">taxes.txt</span><span data-t="env">.env</span><div class="wc"><svg class="lu"><use href="#i-min"/></svg><svg class="lu"><use href="#i-max"/></svg><svg class="lu"><use href="#i-x"/></svg></div></div>
+      <div class="txt" id="s-txt">You’re live. Try to leak something.
+
+Refund to <i class="cov">00000000000000000000</i>
+Card <u class="caret"></u></div>
+     </div>
+     <svg class="ptr" id="s-ptr" viewBox="0 0 24 24" width="30" height="30"><path d="M5 2.5v17l4.4-4.2 2.9 6.6 2.9-1.3-2.9-6.4h6.2z" fill="#111" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg>
+     <div class="toast" id="s-toast"><img src="/img/signal-desktop.svg" alt=""><div><b>Mama</b>Call your aunt, <i class="cov">000000000000000</i>. And eat something.</div></div>
+     <div class="bar"><img src="/img/firefox.svg" alt=""><img src="/img/texteditor.svg" alt=""><img src="/img/libreoffice-calc.svg" alt=""><img src="/img/signal-desktop.svg" alt=""><img src="/img/obs.svg" alt=""><span class="clock"><svg class="lu" viewBox="0 0 24 24"><path d="M12 20h.01" /><path d="M2 8.82a15 15 0 0 1 20 0" /><path d="M5 12.859a10 10 0 0 1 14 0" /><path d="M8.5 16.429a5 5 0 0 1 7 0" /></svg><svg class="lu" viewBox="0 0 24 24"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z" /><path d="M16 9a5 5 0 0 1 0 6" /><path d="M19.364 18.364a9 9 0 0 0 0-12.728" /></svg><span id="s-now">21:07</span></span></div>
+     <div class="cam"></div>
+    </div>
+    <div class="badge" aria-hidden="true"><b>LIVE</b><span id="up">0:00</span></div>
+   </div>
+   <div class="info"><img src="/img/avatar.jpg" width="36" height="36" alt=""><div><b>doing my taxes live</b><span>ola_zyla</span></div><div class="leak"><button id="b-env">Open .env</button><button id="b-msg">Get a text from mum</button></div></div>
+   <div class="chat"><h2>Chat</h2><ol class="log" id="log" tabindex="0" aria-label="Chat messages"></ol><form class="say" id="say"><input aria-label="Send a message" placeholder="Send a message" autocomplete="off" maxlength="120"></form></div>
+  </section>
+  <div class="mine" id="mine">
+   <div class="tabs"><div role="tablist" aria-label="Your files"><button role="tab" id="t-note" data-t="note" aria-controls="txt" aria-selected="true">taxes.txt</button><button role="tab" id="t-env" data-t="env" aria-controls="txt" aria-selected="false" tabindex="-1">.env</button></div><span>Only you see this</span></div>
+   <textarea id="txt" aria-label="Your note. Viewers get it 2 seconds later" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off">You’re live. Try to leak something.
+
+Refund to ola.zyla@example.com
+Card </textarea>
+  </div>
+  <p class="sr" id="told" role="status"></p>
+ </div>
+
+
+ <section class="page split" id="obs">
+  <div>
+   <h2>Works inside OBS</h2>
+   <ol class="steps">
+    <li><a class="link" href="#install">Run the installer</a>, then restart OBS.</li>
+    <li>In OBS, choose <b>Sources > + > PII Guard</b> and pick your display.</li>
+    <li>Remove your normal screen capture, because that one shows everything.</li>
+    <li>Delay your microphone and camera by 2 seconds, so they match the picture.</li>
+   </ol>
+   <a class="more link" href="/obs">OBS guide</a>
+  </div>
+  <video class="film" controls preload="none" playsinline poster="/video/obs.jpg" src="/video/obs.mp4" aria-label="Setting up PII Guard in OBS"></video>
+ </section>
+
+ <section class="page split">
+  <div>
+   <h2>What it covers</h2>
+   <p class="lead">PII Guard runs on your computer and sends nothing anywhere.</p>
+  </div>
+  <div class="lists">
+   <div>
+    <h3>Covered</h3>
+    <ul>
+     <li>Email addresses and phone numbers</li>
+     <li>Payment cards and bank accounts</li>
+     <li>API keys, tokens and passwords</li>
+     <li>IP addresses and PESEL numbers</li>
+     <li>Any word or phrase you add</li>
+     <li>The whole window, when its text can’t be read</li>
+    </ul>
+   </div>
+   <div>
+    <h3>Not covered</h3>
+    <ul>
+     <li>Text inside photos and videos</li>
+     <li>Names and street addresses, unless you add them</li>
+     <li>The first letters of something you type slowly</li>
+     <li>What you say, and what your camera sees</li>
+    </ul>
+    <p class="after"><a class="link" href="https://github.com/pc-style/stream-guard#what-it-can-miss">Everything it can miss</a></p>
+   </div>
+  </div>
+  <video class="film" controls preload="none" playsinline poster="/video/showcase.jpg" src="/video/showcase.mp4" aria-label="PII Guard covering private text in different apps"></video>
+ </section>
+
+ <section class="page split" id="install">
+  <h2>Install</h2>
+  <div>
+   <div class="pick" role="tablist" aria-label="Your system"><button role="tab" data-os="macOS" aria-controls="os-mac" aria-selected="true">macOS</button><button role="tab" data-os="Windows" aria-controls="os-win" aria-selected="false">Windows</button><button role="tab" data-os="Linux" aria-controls="os-linux" aria-selected="false">Linux</button></div>
+   <div id="os-mac" role="tabpanel">
+    <div class="cmd"><code tabindex="0">curl -fsSL https://install.pcstyle.dev/stream-guard.sh | bash</code><button>Copy</button></div>
+    <p class="after">Paste it into Terminal. macOS then asks for two permissions: Accessibility, to find private text, and Screen Recording, to make the covered picture. Needs macOS 13 or newer.</p>
+   </div>
+   <div id="os-win" role="tabpanel" hidden>
+    <div class="cmd"><code tabindex="0">irm https://raw.githubusercontent.com/pc-style/stream-guard/main/install.ps1 | iex</code><button>Copy</button></div>
+    <p class="after">Paste it into PowerShell. The Windows version is new, so check your own apps before you go live with it.</p>
+   </div>
+   <div id="os-linux" role="tabpanel" hidden>
+    <div class="cmd"><code tabindex="0">curl -fsSL https://install.pcstyle.dev/stream-guard.sh | bash</code><button>Copy</button></div>
+    <p class="after">Paste it into a terminal. Needs a 64-bit PC and an X11 session, because Wayland isn’t supported yet.</p>
+   </div>
+   <p class="after">Prefer a file? <a class="link" href="https://github.com/pc-style/stream-guard/releases/latest">All downloads</a></p>
+  </div>
+ </section>
+</main>
+
+<!-- footer -->
+
+<div class="toast" id="toast" role="status"></div>
+</body>
+</html>

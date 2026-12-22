@@ -1,0 +1,24 @@
+# The app's detector, compiled for the demo on the website. It has its own workspace, because it is
+# built for size and only for WebAssembly.
+[package]
+name = "pii-guard-site-detector"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pii-guard-core = { path = "../../crates/core" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
