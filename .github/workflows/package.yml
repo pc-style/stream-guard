@@ -62,6 +62,14 @@ jobs:
       - name: Try install.sh
         if: runner.os != 'Windows'
         run: ./packaging/test-install.sh dist/pii-guard-${{ matrix.package }}.tar.gz
+      # Opened this way, it has none of the permissions that programs in this shell have, like the
+      # first time on a real Mac.
+      - name: Open the app without permissions
+        if: runner.os == 'macOS'
+        run: |
+          open "dist/pii-guard-${{ matrix.package }}/PII Guard.app"
+          sleep 10
+          pgrep -lx pii-guard-app
       - name: Try install.ps1 with PowerShell 7
         if: runner.os == 'Windows'
         shell: pwsh
