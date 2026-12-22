@@ -132,7 +132,9 @@ impl Piece {
                 return None;
             }
             let back = |place: Rect| place.moved(from.x - now.x, from.y - now.y);
-            let mut places: Vec<Rect> = places?.into_iter().map(back).collect();
+            // It showed when it was read, so without any place this isn't clear either.
+            let places = places.filter(|places| !places.is_empty())?;
+            let mut places: Vec<Rect> = places.into_iter().map(back).collect();
             places.retain(|place| !front.iter().any(|window| hides(window, place)));
             return Some(places);
         }

@@ -259,7 +259,9 @@ impl Timeline {
             if covers.len() == unread.covers.len() && steps.iter().all(is_still) {
                 let readings = self.readings.iter_mut().rev();
                 for reading in readings.take_while(|r| r.started >= unread.since) {
-                    reading.unsure.retain(|c| c.window != window);
+                    // What else is unsure has nothing to do with this.
+                    let is_settled = |c: &Cover| c.window == window && is_window(c);
+                    reading.unsure.retain(|c| !is_settled(c));
                 }
             }
             false
@@ -417,11 +419,17 @@ impl Entry {
                 let here = all.filter(|c| c.window == window && !is_window(c));
                 here.filter(|c| c.rect.is_usable()).cloned().collect()
             };
-            let old = secrets(before);
+            let (old, new) = (secrets(before), secrets(self));
             let Some(example) = old.first() else { continue };
             let mut shifts: Vec<Option<Shift>> = vec![None; old.len()];
-            for step in pair(&old, &secrets(self)).into_iter().flatten() {
-                shifts[step.from] = (step.agreed || step.only_copy).then_some(step.shift);
+            let mut others = Vec::new();
+            for (step, cover) in pair(&old, &new).into_iter().zip(&new) {
+                match step {
+                    Some(step) if step.agreed || step.only_copy => {
+                        shifts[step.from] = Some(step.shift);
+                    }
+                    _ => others.push(cover),
+                }
             }
             let known = shifts.iter().flatten().copied();
             let furthest = known.max_by(|a, b| a.length().total_cmp(&b.length()));
@@ -436,9 +444,13 @@ impl Entry {
                 moved().all(|moved| {
                     let is_it = |c: &Cover| c.rect.intersection(&moved.from).is_some();
                     let own = old.iter().zip(&shifts).filter(|(c, _)| is_it(c));
-                    // One that is in view again after it was gone has come back.
-                    let mut own = own.filter_map(|(_, shift)| *shift);
-                    went_on(furthest, moved) && own.all(|s| !moved.gone && went_on(s, moved))
+                    let has_come_back = |(cover, shift): (&Cover, &Option<Shift>)| match shift {
+                        // Or it is in view again after it was gone.
+                        Some(shift) => moved.gone || !went_on(*shift, moved),
+                        // Someone typed there meanwhile.
+                        None => others.iter().any(|other| is_edited(cover, other)),
+                    };
+                    went_on(furthest, moved) && !own.into_iter().any(has_come_back)
                 })
             });
             let Some(furthest) = confirmed else {
@@ -448,10 +460,8 @@ impl Entry {
 
             let frames = [&before.windows, &self.windows].map(|w| frame_of(w, window));
             let room = frames.into_iter().flatten().reduce(|a, b| a.hull(&b));
-            // These may have shown on the way.
-            let hidden = old.iter().zip(&shifts);
-            let hidden = hidden.filter(|(cover, _)| before.out_of_view.contains(cover));
-            for (cover, shift) in hidden {
+            // One that is hidden at either end may have shown on the way.
+            for (cover, shift) in old.iter().zip(&shifts) {
                 let to = shift.unwrap_or(furthest).applied(&cover.rect);
                 self.paths.push(Cover {
                     rect: within(cover.rect.hull(&to), room, cover.rect),
@@ -1779,15 +1789,15 @@ mod tests {
         ));
     }
 
-    /// What is covered in a frame from right after a reading that located secret 1 at `seen`. `read` and `next` are the covers of that reading and the next one, and
+    /// What is covered in a frame from right after a reading that located secret 1 at `y`. `read` and `next` are the covers of that reading and the next one, and
     /// what was out of view.
-    fn after_a_move(read: [&[Cover]; 2], seen: f64, gone: bool, next: [&[Cover]; 2]) -> Vec<Rect> {
+    fn after_a_move(read: [&[Cover]; 2], y: f64, gone: bool, next: [&[Cover]; 2]) -> Vec<Rect> {
         let zero = Instant::now();
         let from = read.concat().iter().find(|c| c.key == 1).unwrap().rect;
         let moved = Moved {
             window: 1,
             from,
-            to: Rect { y: seen, ..from },
+            to: Rect { y, ..from },
             gone,
         };
         let mut timeline = Timeline::new();
@@ -1797,7 +1807,7 @@ mod tests {
                 started: zero + ms(started),
                 asked: zero + ms(started),
                 finished: zero + ms(started + 40),
-                windows: vec![seen_here(1)],
+                windows: vec![seen(1, HERE)],
                 covers: covers.to_vec(),
                 out_of_view: out_of_view.to_vec(),
                 edited: Vec::new(),
@@ -1808,10 +1818,6 @@ mod tests {
     }
 
     const HERE: Rect = Rect::new(0.0, 0.0, 800.0, 600.0);
-
-    fn seen_here(id: u64) -> SeenWindow {
-        seen(id, HERE)
-    }
 
     /// Its element is known.
     fn followed(key: u64, x: f64, y: f64) -> Cover {
@@ -1843,6 +1849,8 @@ mod tests {
             (200.0, vec![]),
             // The rest of the window isn't in the same list.
             (200.0, vec![a(300.0), b(350.0)]),
+            // A letter was typed there as well.
+            (200.0, vec![wide_secret(3, 50.0, 300.0, 108.0), b(350.0)]),
             (200.0, vec![b(500.0)]),
         ] {
             let covers = after_a_move([&[a(300.0), b(500.0)], &[]], seen, false, [&next, &[]]);
@@ -1880,6 +1888,60 @@ mod tests {
         );
         assert!(hides(&covers, Rect::new(50.0, 150.0, 100.0, 166.0)));
         assert!(!hides(&covers, HERE));
+    }
+
+    /// Two rows show the same address. The upper one goes behind another window, and the lower one
+    /// comes out from behind one where the upper one was.
+    #[test]
+    fn a_secret_that_moved_on_is_not_mixed_up_with_a_hidden_copy() {
+        let row = |element: u64, y: f64| Cover {
+            element: Some(element),
+            ..secret(1, 50.0, y)
+        };
+        let covers = after_a_move(
+            [&[row(1, 300.0)], &[row(2, 450.0)]],
+            200.0,
+            false,
+            [&[row(2, 300.0)], &[row(1, 150.0)]],
+        );
+        assert!(hides(&covers, Rect::new(50.0, 150.0, 100.0, 166.0)));
+        assert!(!hides(&covers, HERE));
+    }
+
+    /// The app still gave the old place 250 ms after the page had moved, and then no answer at all.
+    #[test]
+    fn a_page_that_came_back_while_it_was_unreadable_is_covered() {
+        let zero = Instant::now();
+        let there = followed(1, 50.0, 300.0);
+        let unreadable = Cover {
+            rect: HERE,
+            ..window(9, 0.0, 0.0)
+        };
+        let mut timeline = Timeline::new();
+        for started in [0, 800, 1250, 1450, 1650, 2300, 3000] {
+            let moved = Moved {
+                window: 1,
+                from: there.rect,
+                to: there.rect.moved(0.0, -100.0),
+                gone: false,
+            };
+            let cover = if started == 1450 { &unreadable } else { &there };
+            timeline.push(CoverSet {
+                started: zero + ms(started),
+                asked: zero + ms(started),
+                finished: zero + ms(started + 40),
+                windows: vec![seen(1, HERE)],
+                covers: vec![Cover {
+                    window: 1,
+                    ..cover.clone()
+                }],
+                out_of_view: Vec::new(),
+                edited: Vec::new(),
+                moved: Vec::from_iter((started == 1250).then_some(moved)),
+            });
+        }
+        assert!(hides(&rects(&timeline, zero + ms(1000)), HERE));
+        assert_eq!(rects(&timeline, zero + ms(2450)), [there.rect]);
     }
 
     /// The first letters that look like a secret turn up as suddenly as a message that slides in.
