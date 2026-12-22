@@ -112,7 +112,7 @@ impl Timeline {
             shifts: vec![Shift::default(); covers.len()],
             covers,
             out_of_view: set.out_of_view,
-            paths: Vec::new(),
+            paths: set.strayed,
             arrivals: Vec::new(),
             unsure: Vec::new(),
         };
@@ -947,6 +947,7 @@ mod tests {
                 covers: covers.to_vec(),
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
+                strayed: Vec::new(),
             });
         }
         timeline
@@ -1061,6 +1062,7 @@ mod tests {
                 covers: vec![cover],
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
+                strayed: Vec::new(),
             });
         }
         timeline
@@ -1310,6 +1312,7 @@ mod tests {
                 covers: vec![secret(1, 50.0, y), secret(2, 50.0, y + 30.0)],
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
+                strayed: Vec::new(),
             });
         }
         timeline
@@ -1493,6 +1496,7 @@ mod tests {
                     covers: covers.into_iter().collect(),
                     out_of_view: Vec::new(),
                     edited: Vec::new(),
+                    strayed: Vec::new(),
                 });
             }
             Slow(zero, timeline)
@@ -1553,6 +1557,7 @@ mod tests {
                 covers: Vec::new(),
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
+                strayed: Vec::new(),
             });
         }
         let at = |time| timeline.windows(zero + ms(time))[0].id;
@@ -1612,6 +1617,7 @@ mod tests {
                     covers: Vec::new(),
                     out_of_view: vec![secret(1, 50.0, 100.0)],
                     edited: Vec::new(),
+                    strayed: Vec::new(),
                 });
             }
             rects(&timeline, zero + ms(1200))
@@ -1708,6 +1714,33 @@ mod tests {
         ));
     }
 
+    /// The page went up and came back while a reading was located, so all readings say the same.
+    #[test]
+    fn where_a_secret_strayed_during_a_reading_is_covered() {
+        let zero = Instant::now();
+        let mut timeline = Timeline::new();
+        for started in [0, 1000, 2000] {
+            let strayed = secret(1, 50.0, 200.0);
+            timeline.push(CoverSet {
+                started: zero + ms(started),
+                asked: zero + ms(started),
+                finished: zero + ms(started + 100),
+                windows: vec![seen(1, Rect::new(0.0, 0.0, 800.0, 600.0))],
+                covers: vec![secret(1, 50.0, 300.0)],
+                out_of_view: Vec::new(),
+                edited: Vec::new(),
+                strayed: (started == 1000).then_some(strayed).into_iter().collect(),
+            });
+        }
+        let is_covered = |time: u64| {
+            hides(
+                &rects(&timeline, zero + ms(time)),
+                secret(1, 50.0, 200.0).rect,
+            )
+        };
+        assert_eq!([1000, 1100, 1300].map(is_covered), [true, true, false]);
+    }
+
     /// The first letters that look like a secret turn up as suddenly as a message that slides in.
     #[test]
     fn what_was_typed_or_deleted_is_covered_only_in_its_place() {
@@ -1731,6 +1764,7 @@ mod tests {
                         covers: covers.clone(),
                         out_of_view: Vec::new(),
                         edited: edited.to_vec(),
+                        strayed: Vec::new(),
                     });
                 }
                 rects(&timeline, zero + ms(900))

@@ -18,7 +18,7 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFType};
 use objc2_core_graphics::{kCGDockWindowLevel, kCGStatusWindowLevel};
 use objc2_foundation::{NSURL, ns_string};
 use pii_guard_core::{
-    Content, ReadError, ReadRequest, Reading, Rect, Run, RunId, TextReader, Unreadable,
+    Content, Drift, ReadError, ReadRequest, Reading, Rect, Run, RunId, TextReader, Unreadable,
     WindowReading,
 };
 
@@ -152,6 +152,7 @@ struct Shown {
     floating_own: Vec<Rect>,
     /// Whether something in it isn't where its app says. Then nothing else in it is believed.
     lost: bool,
+    drift: Drift,
 }
 
 struct Watched {
@@ -233,6 +234,10 @@ impl TextReader for Reader {
                 behind_own: window.behind_own,
                 floating_own: window.floating_own,
                 lost: false,
+                drift: Drift {
+                    window: window.id.into(),
+                    ..Drift::default()
+                },
             });
         }
         Ok(Reading {
@@ -243,7 +248,7 @@ impl TextReader for Reader {
     }
 
     fn locate(&mut self, run: RunId, range: Range<usize>) -> Option<Vec<Rect>> {
-        let (piece, window) = self.latest.get_mut(usize::try_from(run.0).ok()?)?;
+        let (piece, window) = self.latest.get(usize::try_from(run.0).ok()?)?;
         let limits = Limits {
             deadline: Instant::now() + LOCATE.0,
             call: LOCATE.1,
@@ -253,29 +258,26 @@ impl TextReader for Reader {
             return Some(vec![window.frame]);
         }
         // What is behind the windows of its own app isn't even read.
-        let is_hidden =
-            |piece: &Piece| window.behind.iter().any(|front| hides(front, &piece.frame));
-        let locate = |piece: &Piece| {
-            if is_hidden(piece) {
-                Some(Vec::new())
-            } else {
-                piece.locate(range.clone(), &window.behind, limits)
-            }
+        let is_hidden = window.behind.iter().any(|front| hides(front, &piece.frame));
+        let mut places = if is_hidden {
+            Some(Vec::new())
+        } else {
+            piece.locate(range, &window.behind, limits)
         };
-        let mut places = locate(piece);
-        if let Some(page) = &piece.page.clone() {
+        if let Some(page) = &piece.page {
             let front = Front {
                 all: &window.behind,
                 own: &window.behind_own,
                 floating: &window.floating_own,
                 window: window.id,
             };
-            let read_at = piece.frame;
-            let check = if is_hidden(piece) {
-                self.checks.confirm_hidden(page, piece, front, limits)
+            // The page can scroll meanwhile.
+            let mut now = piece.clone();
+            let check = if is_hidden {
+                self.checks.confirm_hidden(page, &mut now, front, limits)
             } else {
                 let known = places.as_deref().unwrap_or_default();
-                self.checks.confirm(page, piece, known, front, limits)
+                self.checks.confirm(page, &mut now, known, front, limits)
             };
             if check == Check::Lost {
                 window.lost = true;
@@ -284,22 +286,10 @@ impl TextReader for Reader {
                 }
                 return Some(vec![window.frame]);
             }
-            if check == Check::Away {
-                // It showed there when it was read. The next reading knows that it is gone.
-                places = places.filter(|places| !places.is_empty());
-            } else if piece.frame != read_at {
-                // The page has scrolled meanwhile. Frames can show the text at both places and in
-                // between.
-                places = Some(match (places, locate(piece)) {
-                    (Some(before), Some(now)) if before.len() == now.len() => {
-                        before.iter().zip(&now).map(|(a, b)| a.hull(b)).collect()
-                    }
-                    (before, now) => {
-                        let before = before.unwrap_or_else(|| vec![read_at]);
-                        let now = now.unwrap_or_else(|| vec![piece.frame]);
-                        [before, now].concat()
-                    }
-                });
+            if let Some(from) = piece.whole.filter(|_| !now.trail.is_empty()) {
+                now.trail.iter().for_each(|to| window.drift.add(&from, to));
+                // It showed when it was read, even if it had left that place when it was located.
+                places = places.filter(|places| is_hidden || !places.is_empty());
             }
         }
         let frame = &window.frame;
@@ -312,6 +302,15 @@ impl TextReader for Reader {
             });
         }
         places
+    }
+
+    fn drifts(&self) -> Vec<Drift> {
+        let drifts = self.shown.iter().map(|window| window.drift);
+        let still = |window| Drift {
+            window,
+            ..Drift::default()
+        };
+        drifts.filter(|d| *d != still(d.window)).collect()
     }
 }
 

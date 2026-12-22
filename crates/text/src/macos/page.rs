@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    iter,
+    iter, mem,
     sync::LazyLock,
     thread,
     time::{Duration, Instant},
@@ -276,7 +276,7 @@ impl Checks {
                     // Then the text is where the control has it, so the place of that is what
                     // counts.
                     Ok(Some(Shown::Control(control))) => {
-                        let check = self.confirms_control(page, &control, front, limits);
+                        let check = self.confirms_control(page, piece, &control, front, limits);
                         let mut check = check.unwrap_or(Check::Lost);
                         // The page can have scrolled while the control was checked.
                         if check == Check::There {
@@ -317,6 +317,7 @@ impl Checks {
     fn confirms_control(
         &mut self,
         page: &Page,
+        piece: &mut Piece,
         control: &Element,
         front: Front,
         limits: Limits,
@@ -341,7 +342,13 @@ impl Checks {
                     break;
                 }
                 tries += 1;
-                let follow = || Now::of(control, page, &mut frame, limits);
+                let follow = || {
+                    let now = Now::of(control, page, &mut frame, limits);
+                    if matches!(now, Now::Moved | Now::Away) {
+                        piece.follow(limits);
+                    }
+                    now
+                };
                 match notices(page, point, tries, limits, follow) {
                     Now::Moved => {}
                     Now::Away => return Ok(Check::Away),
@@ -450,25 +457,22 @@ pub(super) enum Now {
 }
 
 impl Now {
-    /// Looks where an element is now, and changes `frame` to that while it is in view.
+    /// Looks where an element is now, and changes `frame` to that.
     pub(super) fn of(element: &Element, page: &Page, frame: &mut Rect, limits: Limits) -> Self {
         let Ok(look) = Look::at(element, limits) else {
             return Self::Unknown;
         };
-        let Some(now) = look.frame else {
-            return if look.is_nowhere {
-                Self::Away
-            } else {
-                Self::Unknown
-            };
+        let nowhere = look.nowhere.map(|(x, y)| Rect::new(x, y, 0.0, 0.0));
+        let Some(now) = look.frame.or(nowhere) else {
+            return Self::Unknown;
         };
+        let before = mem::replace(frame, now);
         let shown = now.intersection(&page.frame);
         if !shown.is_some_and(|shown| shown.w > SPECK && shown.h > SPECK) {
             Self::Away
-        } else if now == *frame {
+        } else if now == before {
             Self::Same
         } else {
-            *frame = now;
             Self::Moved
         }
     }
@@ -586,8 +590,8 @@ fn is_in(element: &Element, outer: &Element, limits: Limits) -> Result<bool, Sto
 struct Look {
     is_control: bool,
     frame: Option<Rect>,
-    /// Whether it has a place, but no width or height there.
-    is_nowhere: bool,
+    /// Where it is when it has no width or height there.
+    nowhere: Option<(f64, f64)>,
     parent: Option<Element>,
 }
 
@@ -602,7 +606,7 @@ impl Look {
                 Some("AXButton" | "AXCheckBox" | "AXLink" | "AXPopUpButton" | "AXRadioButton")
             ),
             frame: values.frame(1, 2),
-            is_nowhere: values.nowhere(1, 2).is_some(),
+            nowhere: values.nowhere(1, 2),
             parent: values.element(3),
         })
     }

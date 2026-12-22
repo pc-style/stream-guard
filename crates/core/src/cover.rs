@@ -41,6 +41,8 @@ pub struct CoverSet {
     /// The covers of this reading and the one before for secrets that someone typed or deleted in
     /// between. The text around them stayed where it was, so these didn't come from anywhere else.
     pub edited: Vec<Cover>,
+    /// Where the secrets may have gone while this reading was located, before the next one began.
+    pub strayed: Vec<Cover>,
 }
 
 /// A window that was open when a frame was checked.

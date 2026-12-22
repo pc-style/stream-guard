@@ -19,6 +19,46 @@ pub trait TextReader {
     /// `None` when the app can't say, or when the text changed since it was read. The frame of the
     /// whole window when the text may be somewhere else than its element.
     fn locate(&mut self, run: RunId, range: Range<usize>) -> Option<Vec<Rect>>;
+
+    /// How far the text in some windows went after the latest reading, as far as `locate` noticed.
+    /// `locate` itself gives the places where the text was read.
+    fn drifts(&self) -> Vec<Drift> {
+        Vec::new()
+    }
+}
+
+/// How far text in a window went in each direction. Never negative.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Drift {
+    /// The [`WindowReading::id`].
+    pub window: u64,
+    pub left: f64,
+    pub right: f64,
+    pub up: f64,
+    pub down: f64,
+}
+
+impl Drift {
+    /// Notes that something went from one place to another. Browsers cut off what is out of view, so
+    /// the side that went furthest counts.
+    pub fn add(&mut self, from: &Rect, to: &Rect) {
+        let across = [to.x - from.x, to.right() - from.right()];
+        let down = [to.y - from.y, to.bottom() - from.bottom()];
+        self.left = across.iter().fold(self.left, |most, by| most.max(-by));
+        self.right = across.into_iter().fold(self.right, f64::max);
+        self.up = down.iter().fold(self.up, |most, by| most.max(-by));
+        self.down = down.into_iter().fold(self.down, f64::max);
+    }
+
+    /// Everywhere that something at `rect` may have gone.
+    pub fn applied(&self, rect: &Rect) -> Rect {
+        Rect::new(
+            rect.x - self.left,
+            rect.y - self.up,
+            rect.w + self.left + self.right,
+            rect.h + self.up + self.down,
+        )
+    }
 }
 
 #[derive(Clone, Debug)]

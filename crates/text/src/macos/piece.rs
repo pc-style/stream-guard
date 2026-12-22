@@ -39,6 +39,8 @@ pub(super) struct Piece {
     pub(super) shift: f64,
     /// Set when Chromium shows it in a page, because it can be wrong about where that is.
     pub(super) page: Option<Page>,
+    /// Where else the element was since it was read.
+    pub(super) trail: Vec<Rect>,
 }
 
 impl Piece {
@@ -92,13 +94,15 @@ impl Piece {
         Some(rects)
     }
 
-    /// Takes over where the element is now, because a page can scroll on after it was read. When it
-    /// went out of view, the piece stays where it was.
+    /// Takes over where the element is now, because a page can scroll on after it was read.
     pub(super) fn follow(&mut self, limits: Limits) -> Now {
         let (Some(page), Some(whole)) = (&self.page, &mut self.whole) else {
             return Now::Same;
         };
         let now = Now::of(&self.element, page, whole, limits);
+        if matches!(now, Now::Moved | Now::Away) {
+            self.trail.push(*whole);
+        }
         if let (Now::Moved, Some(shown)) = (&now, whole.intersection(&page.frame)) {
             self.frame = shown;
         }

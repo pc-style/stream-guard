@@ -352,6 +352,7 @@ impl Walk<'_> {
                     app: app.clone(),
                     frame: page.frame,
                 }),
+                trail: Vec::new(),
             };
             self.add_text(piece, role, &values, is_large, &place, !children.is_empty())?;
         }
