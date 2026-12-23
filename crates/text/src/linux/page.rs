@@ -188,12 +188,15 @@ struct Known {
     /// `shown_since` is when it began to.
     is_doubtful: bool,
     shown_since: Option<Instant>,
+    /// The same for both its ends.
+    whole_since: Option<Instant>,
     /// Where all texts in the window were in the last reading that has it in such a place.
     found: Option<Rc<Places<Element>>>,
     /// When a reading last looked for it.
     watched: Instant,
     /// Whether it was seen where Chromium didn't have it, and the page hasn't confirmed both its ends
-    /// since. Then the page may have moved it, and what was found before says nothing about where it is.
+    /// for a while since. Then the page may have moved it, and what was found before says nothing
+    /// about where it is.
     is_apart: bool,
     /// Whether it is behind another part of the page, such as a bar at the top.
     is_behind: bool,
@@ -201,19 +204,41 @@ struct Known {
 }
 
 impl Known {
-    fn forget_found(&mut self) {
-        (self.is_confirmed, self.found) = (false, None);
-        self.confirm(false);
+    fn new(inside: Option<Vec<Element>>, now: Instant) -> Self {
+        Self {
+            inside,
+            looks: HashMap::new(),
+            misses: (0, None),
+            is_confirmed: false,
+            is_doubtful: false,
+            shown_since: None,
+            whole_since: None,
+            found: None,
+            watched: now,
+            is_apart: false,
+            is_behind: false,
+            used: now,
+        }
     }
 
-    /// Takes note of whether the page has it where Chromium says. Returns whether that is certain.
-    fn confirm(&mut self, is_there: bool) -> bool {
-        if !is_there {
+    fn forget_found(&mut self) {
+        (self.is_confirmed, self.found) = (false, None);
+        self.confirm(None, Instant::now());
+    }
+
+    /// Takes note of what the page has of it where Chromium says. Returns whether that is certain.
+    fn confirm(&mut self, shown: Option<Parts>, now: Instant) -> bool {
+        if !matches!(shown, Some(Parts::Ends)) {
+            self.whole_since = None;
+        } else if now - *self.whole_since.get_or_insert(now) >= DOUBT {
+            self.is_apart = false;
+        }
+        if shown.is_none() {
             (self.is_doubtful, self.shown_since) = (true, None);
             return false;
         }
-        let since = *self.shown_since.get_or_insert_with(Instant::now);
-        self.is_doubtful &= since.elapsed() < DOUBT;
+        let since = *self.shown_since.get_or_insert(now);
+        self.is_doubtful &= now - since < DOUBT;
         !self.is_doubtful
     }
 }
@@ -408,20 +433,8 @@ impl Pages {
             inside.push(above);
         }
         let inside = inside.last().is_some_and(is_page).then_some(inside);
-        let known = Known {
-            inside: inside.clone(),
-            looks: HashMap::new(),
-            misses: (0, None),
-            is_confirmed: false,
-            is_doubtful: false,
-            shown_since: None,
-            found: None,
-            watched: now,
-            is_apart: false,
-            is_behind: false,
-            used: now,
-        };
-        self.texts.insert(element.clone(), known);
+        self.texts
+            .insert(element.clone(), Known::new(inside.clone(), now));
         Ok(inside)
     }
 
@@ -649,7 +662,7 @@ impl Pages {
                         text.is_doubtful &= is_apart;
                     } else if is_apart {
                         text.is_apart = true;
-                        text.confirm(false);
+                        text.confirm(None, Instant::now());
                     }
                 }
                 return Some(
@@ -810,20 +823,25 @@ impl Pages {
         for side in 0..2 {
             // Again for the second one, because it moves meanwhile.
             let Some(ends) = part.ends(bus, inside).await else {
+                if let Some(text) = self.texts.get_mut(element) {
+                    text.whole_since = None;
+                }
                 return;
             };
             let is_there = self.shows(bus, document, element, ends[side]).await;
             if !is_there {
-                self.is_certain(element, false);
+                self.is_certain(element, None);
                 return;
             }
         }
-        if !self.is_certain(element, true) {
+        if !self.is_certain(element, Some(Parts::Ends)) {
             return;
         }
-        if let Some(text) = self.texts.get_mut(element) {
-            (text.is_confirmed, text.is_apart) = (true, false);
-        }
+        let text = self.texts.get_mut(element);
+        let Some(text) = text.filter(|text| !text.is_apart) else {
+            return;
+        };
+        text.is_confirmed = true;
         self.note_moving(bus, window, part.piece).await;
     }
 
@@ -897,14 +915,14 @@ impl Pages {
     ) -> bool {
         let piece = part.piece;
         let shown = self.shown(bus, inside, part, places).await;
-        if !self.is_certain(&piece.element, shown.is_some()) {
+        let mut is_whole = matches!(shown, Some(Parts::Ends));
+        if !self.is_certain(&piece.element, shown) {
             return false;
         }
-        let is_whole = matches!(shown, Some(Parts::Ends));
         if let Some(text) = self.texts.get_mut(&piece.element) {
+            is_whole &= !text.is_apart;
             (text.misses, text.is_confirmed) = ((0, None), is_whole);
             text.is_behind &= !is_whole;
-            text.is_apart &= !is_whole;
         }
         if is_whole && is_where_read(bus, window, piece).await {
             self.note_found(&piece.element);
@@ -943,9 +961,9 @@ impl Pages {
         None
     }
 
-    fn is_certain(&mut self, element: &Element, is_there: bool) -> bool {
+    fn is_certain(&mut self, element: &Element, shown: Option<Parts>) -> bool {
         let text = self.texts.get_mut(element);
-        text.is_some_and(|text| text.confirm(is_there))
+        text.is_some_and(|text| text.confirm(shown, Instant::now()))
     }
 
     /// Whether a field is where Chromium says.
@@ -1564,4 +1582,33 @@ fn at_corner(place: &Rect, size: &Rect) -> Rect {
 fn contains(frame: &Rect, (x, y): Point) -> bool {
     let (x, y) = (f64::from(x), f64::from(y));
     (frame.x..frame.right()).contains(&x) && (frame.y..frame.bottom()).contains(&y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The page may show one end long before the other.
+    #[test]
+    fn trusts_a_text_seen_elsewhere_once_both_ends_showed_for_a_while() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut text = Known::new(None, start);
+        text.is_apart = true;
+        text.confirm(None, start);
+
+        assert!(!text.confirm(Some(Parts::Some), start));
+        // Its place is certain by now, so the cover can go there.
+        assert!(text.confirm(Some(Parts::Some), at(210)));
+        text.confirm(Some(Parts::Ends), at(220));
+        text.confirm(Some(Parts::Ends), at(419));
+        assert!(text.is_apart);
+        // One end is hidden for a moment.
+        text.confirm(Some(Parts::Some), at(425));
+        text.confirm(Some(Parts::Ends), at(430));
+        text.confirm(Some(Parts::Ends), at(629));
+        assert!(text.is_apart);
+        text.confirm(Some(Parts::Ends), at(630));
+        assert!(!text.is_apart);
+    }
 }
