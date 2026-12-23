@@ -472,6 +472,25 @@ const scenes = {
     await sleep(700);
   },
 
+  /** A row is held in its place while the page scrolls. The page comes to where it has the row, and goes on. */
+  async 'page passes a held row'() {
+    const rows = Array.from({ length: 24 }, (_, i) => el('div', { className: 'row' },
+      ...(i === 6 ? ['Write to ', hidden(SECRET.email)] : [`Task ${i + 1} of this week`])));
+    show(title('This week'), ...rows);
+    stage.append(el('div', { className: 'bar' }, 'A bar that stays in place'));
+    const own = rows[6];
+    own.classList.add('movable');
+    await sleep(1200);
+    const far = Math.round(own.getBoundingClientRect().top) - 31;
+    own.classList.add('ghost');
+    await sleep(650);
+    for (const to of [0, 60, far]) {
+      scrollTo(0, to);
+      own.style.transform = `translateY(${to - 60}px)`;
+      await sleep(to === far ? 3000 : 1000);
+    }
+  },
+
   'rows make room under a header': () => makeRoom('group'),
   'links make room under a header': () => makeRoom('link'),
 

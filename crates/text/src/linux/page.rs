@@ -192,8 +192,8 @@ struct Known {
     found: Option<Rc<Places<Element>>>,
     /// When a reading last looked for it.
     watched: Instant,
-    /// Whether it was seen where Chromium didn't have it. Then the page may have moved it, and what
-    /// was found before says nothing about where it is.
+    /// Whether it was seen where Chromium didn't have it, and the page hasn't confirmed both its ends
+    /// since. Then the page may have moved it, and what was found before says nothing about where it is.
     is_apart: bool,
     /// Whether it is behind another part of the page, such as a bar at the top.
     is_behind: bool,
@@ -214,7 +214,6 @@ impl Known {
         }
         let since = *self.shown_since.get_or_insert_with(Instant::now);
         self.is_doubtful &= since.elapsed() < DOUBT;
-        self.is_apart &= self.is_doubtful;
         !self.is_doubtful
     }
 }
@@ -635,16 +634,22 @@ impl Pages {
             if let Some((right, down)) = moved {
                 let is_there = (right, down) == (0.0, 0.0);
                 let text = self.texts.get(&piece.element);
-                let mut is_apart = !is_there && text.is_some_and(|text| text.is_apart);
-                if !is_there && !is_apart {
+                let mut is_apart = text.is_some_and(|text| text.is_apart);
+                if is_there && is_apart {
+                    // The page can have scrolled to where it holds a row that is being dragged.
+                    self.confirm(bus, window, &inside, &part, &places).await;
+                } else if !is_there && !is_apart {
                     let asked = (&part, &places[..]);
                     is_apart = !self.was_there(bus, window, asked, (right, down)).await;
                 }
                 if let Some(text) = self.texts.get_mut(&piece.element) {
-                    text.is_apart = is_apart;
                     if is_there {
                         text.misses = (0, None);
-                        (text.is_doubtful, text.is_behind) = (false, false);
+                        text.is_behind = false;
+                        text.is_doubtful &= is_apart;
+                    } else if is_apart {
+                        text.is_apart = true;
+                        text.confirm(false);
                     }
                 }
                 return Some(
@@ -817,7 +822,7 @@ impl Pages {
             return;
         }
         if let Some(text) = self.texts.get_mut(element) {
-            text.is_confirmed = true;
+            (text.is_confirmed, text.is_apart) = (true, false);
         }
         self.note_moving(bus, window, part.piece).await;
     }
@@ -899,6 +904,7 @@ impl Pages {
         if let Some(text) = self.texts.get_mut(&piece.element) {
             (text.misses, text.is_confirmed) = ((0, None), is_whole);
             text.is_behind &= !is_whole;
+            text.is_apart &= !is_whole;
         }
         if is_whole && is_where_read(bus, window, piece).await {
             self.note_found(&piece.element);
