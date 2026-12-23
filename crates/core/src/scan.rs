@@ -152,6 +152,7 @@ impl Scanner {
             app: window.app.clone(),
             key: self.keys.hash_one((window.id, "window")),
             element: None,
+            anywhere: true,
         }));
     }
 }
@@ -715,6 +716,7 @@ impl WindowScan<'_> {
         let outside = |rect: &Rect| frame.is_usable() && rect.intersection(&frame).is_none();
         let is_known = rects.as_ref().is_some_and(|r| !r.iter().any(outside));
         let mut rects = rects.unwrap_or_default();
+        let is_anywhere = self.is_anywhere(&rects);
         let around = usable_or(frame, usable_or(self.window.frame, EVERYWHERE));
         if !is_known {
             rects.push(around);
@@ -724,6 +726,7 @@ impl WindowScan<'_> {
         let whole = self.wholes.entry(run);
         let whole = *whole.or_insert_with(|| element.map(|e| self.keys.hash_one((e, text))));
         let cover = |rect| Cover {
+            anywhere: is_anywhere || self.is_all(&rect),
             rect: grown(rect),
             reason: CoverReason::Secret(kind),
             window: self.window.id,
@@ -731,11 +734,11 @@ impl WindowScan<'_> {
             key,
             element: whole,
         };
-        if rects.is_empty() {
-            self.out_of_view.push(cover(around));
-        }
+        let covers: Vec<Cover> = rects.into_iter().map(&cover).collect();
+        let out_of_view = covers.is_empty().then(|| cover(around));
+        self.out_of_view.extend(out_of_view);
         let first = self.covers.len();
-        self.covers.extend(rects.into_iter().map(cover));
+        self.covers.extend(covers);
         self.covered[run].push((range, first..self.covers.len()));
     }
 
@@ -2078,6 +2081,7 @@ mod tests {
             .answers(Some(rows.into()))
             .covers();
         assert!(rows.iter().all(|row| hides(&covers, row.inflated(-1.0))));
+        assert!(covers.iter().all(|cover| cover.anywhere));
     }
 
     #[test]

@@ -214,12 +214,9 @@ impl Timeline {
         // Places can be later than the text, so a reading after the frame may still have an old one.
         let settled = first_from(captured + PLACES_BEHIND).unwrap_or(self.readings.len() - 1);
         let near = self.readings.range(before..=settled);
-        let near = near.map(|r| (r, &r.covers));
-        let later = self.readings.range(before + 1..).map(|r| (r, &r.arrivals));
-        let located = near.chain(later).flat_map(|(reading, covers)| {
-            let covers = covers.iter();
-            covers.filter(|cover| reading.has_place(cover))
-        });
+        let near = near.flat_map(|r| &r.covers);
+        let later = self.readings.range(before + 1..).flat_map(|r| &r.arrivals);
+        let located = near.chain(later).filter(|cover| !cover.anywhere);
         without_repeats(located.cloned().collect())
     }
 
@@ -240,10 +237,9 @@ impl Timeline {
         let rests = |c: &&Cover| {
             let known = places(&after.covers, c);
             let near = places(&located, c);
-            after.has_place(c)
-                && places(&before.covers, c) == known
-                && !near.is_empty()
+            places(&before.covers, c) == known
                 && near.iter().all(|place| known.contains(place))
+                && known.iter().all(|place| near.contains(place))
         };
         after.covers.iter().filter(rests).cloned().collect()
     }
@@ -389,13 +385,6 @@ impl Timeline {
 }
 
 impl Entry {
-    /// Whether this says where in its window a secret is. As wide as the window means that the app
-    /// doesn't know that.
-    fn has_place(&self, cover: &Cover) -> bool {
-        let window = frame_of(&self.windows, cover.window);
-        !is_window(cover) && window.is_none_or(|window| cover.rect.w < window.w)
-    }
-
     /// Works out how the covers of `before` turned into the covers of this reading. Those that are
     /// in `edited` turned up or vanished in their place.
     fn compare(&mut self, before: &Entry, edited: &[Cover]) {
@@ -1099,7 +1088,8 @@ fn is_window(cover: &Cover) -> bool {
     matches!(cover.reason, CoverReason::Window(_))
 }
 
-/// Leaves out covers that lie inside another cover for the same thing.
+/// Leaves out covers that lie inside another cover for the same thing. A known place stays when it
+/// is inside of an unknown one.
 fn without_repeats(mut covers: Vec<Cover>) -> Vec<Cover> {
     let area = |cover: &Cover| cover.rect.w * cover.rect.h;
     covers.sort_by(|a, b| a.key.cmp(&b.key).then(area(b).total_cmp(&area(a))));
@@ -1109,7 +1099,7 @@ fn without_repeats(mut covers: Vec<Cover>) -> Vec<Cover> {
             .iter()
             .rev()
             .take_while(|k| k.key == cover.key)
-            .any(|k| k.rect.holds(&cover.rect));
+            .any(|k| k.rect.holds(&cover.rect) && (cover.anywhere || !k.anywhere));
         if !repeated {
             kept.push(cover);
         }
@@ -1214,6 +1204,15 @@ mod tests {
             app: "Example".into(),
             key,
             element: None,
+            anywhere: false,
+        }
+    }
+
+    fn anywhere(key: u64, room: Rect) -> Cover {
+        Cover {
+            rect: room,
+            anywhere: true,
+            ..secret(key, 0.0, 0.0)
         }
     }
 
@@ -1225,6 +1224,7 @@ mod tests {
             app: "Example".into(),
             key,
             element: None,
+            anywhere: true,
         }
     }
 
@@ -1714,13 +1714,15 @@ mod tests {
     fn only_the_places_around_a_frame_are_located() {
         let room = Rect::new(0.0, 0.0, 800.0, 600.0);
         let [a, b, c] = [100.0, 200.0, 300.0].map(|y| [secret(1, 50.0, y)]);
-        let whole = [wide_secret(1, 0.0, 400.0, 800.0)];
+        // One copy of it can be anywhere in the window, and another one is somewhere in that place.
+        let other = secret(1, 50.0, 500.0);
+        let both = [anywhere(1, room), other.clone()];
         let zero = Instant::now();
         let readings: [(u64, u64, &[Cover]); 4] = [
             (0, 10, &a),
             (1000, 1010, &b),
             (2000, 2010, &c),
-            (3000, 3010, &whole),
+            (3000, 3010, &both),
         ];
         let timeline = timeline_with(zero, &[seen(1, room)], &readings);
         let located = |at| -> Vec<Rect> {
@@ -1731,8 +1733,7 @@ mod tests {
         assert_eq!(located(1400), [b[0].rect, c[0].rect]);
         // The reading at 1000 can still have an old place.
         assert_eq!(located(500), [a[0].rect, b[0].rect, c[0].rect]);
-        // As wide as the window, so it can be anywhere in there.
-        assert_eq!(located(2400), [c[0].rect]);
+        assert_eq!(located(2400), [c[0].rect, other.rect]);
         // Everything on the way is covered all the same.
         assert!(hides(
             &rects(&timeline, zero + ms(500)),
@@ -1746,7 +1747,7 @@ mod tests {
         let still = secret(1, 50.0, 100.0);
         let (from, to) = (secret(2, 50.0, 200.0), secret(2, 50.0, 230.0));
         let copies = [secret(3, 50.0, 300.0), secret(3, 50.0, 400.0)];
-        let whole = wide_secret(4, 0.0, 500.0, 800.0);
+        let whole = anywhere(4, room);
         let [one, two] = copies.clone();
         let zero = Instant::now();
         let first = [still.clone(), from, one.clone(), whole.clone()];

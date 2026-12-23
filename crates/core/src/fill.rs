@@ -1156,6 +1156,7 @@ mod tests {
             app: "Example".into(),
             key: 0,
             element: None,
+            anywhere: false,
         }
     }
 

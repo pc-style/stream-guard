@@ -12,8 +12,8 @@ use std::{
 
 use pii_guard_capture::FrameSink;
 use pii_guard_core::{
-    Content, Cover, CoverReason, CoverSet, Kind, OnSecret, ReadRequest, Reading, Rect, Run, RunId,
-    TextReader, Timeline, Unreadable, Verdict, WindowReading,
+    Content, Cover, CoverReason, CoverSet, Detector, Kind, OnSecret, ReadRequest, Reading, Rect,
+    Run, RunId, Scanner, TextReader, Timeline, Unreadable, Verdict, WindowReading,
 };
 
 use super::*;
@@ -740,6 +740,7 @@ fn a_later_frame_fills_doubtful_places_only_when_it_is_close() {
                 app: "Example".into(),
                 key: 1,
                 element: None,
+                anywhere: false,
             };
             let set = CoverSet {
                 started: at(time),
@@ -788,9 +789,11 @@ fn halves_of_two_lines_do_not_add_up_to_a_secret() {
         frame
     };
     // How many of its letters show. Readings have it in its place from `noticed` until `gone`.
-    let shown = |left_behind: &[(usize, &str)], noticed: u64, gone: u64| {
+    let shown = |window: Rect, left_behind: &[(usize, &str)], noticed: u64, gone: u64| {
         let truth = picture_of(&[left_behind, &[(128, SECRET)]].concat(), 1200);
         let mut pipeline = Pipeline::new(config());
+        let mut scanner = Scanner::new();
+        let detector = Detector::new(&BTreeSet::from([Kind::Phrase]), &[SECRET.into()]);
         for frame in [
             picture_of(&[(32, SECRET), (128, "12340000")], 300),
             truth.clone(),
@@ -805,25 +808,29 @@ fn halves_of_two_lines_do_not_add_up_to_a_secret() {
                 _ if time < gone => 128.0,
                 _ => 224.0,
             };
-            let secret = Cover {
-                rect: Rect::new(62.0, top - 2.0, 132.0, 20.0),
-                reason: CoverReason::Secret(Kind::Phrase),
-                window: 1,
-                app: "Example".into(),
-                key: 1,
-                element: Some(1),
+            let text = Rect::new(64.0, top, 128.0, 16.0);
+            let run = Run {
+                id: RunId(0),
+                text: SECRET.into(),
+                frame: text,
+                password: false,
+                label: None,
+                element: None,
             };
-            let set = CoverSet {
+            let reading = Reading {
                 started: at(time),
-                asked: at(time),
                 finished: at(time + 10),
-                windows: Vec::new(),
-                covers: vec![secret],
-                out_of_view: Vec::new(),
-                edited: Vec::new(),
-                moved: Vec::new(),
-                vague: Vec::new(),
+                windows: vec![WindowReading {
+                    id: 1,
+                    app: "Example".into(),
+                    frame: window,
+                    solid: vec![window],
+                    is_desktop: false,
+                    content: Content::Text(vec![run]),
+                }],
             };
+            let set = scanner.scan(&reading, &detector, &mut |_, _| Some(vec![text]));
+            assert_eq!(set.covers.len(), 1);
             pipeline.reading(pipeline.rules, set);
         }
         let mut filler = Filler::default();
@@ -839,11 +846,14 @@ fn halves_of_two_lines_do_not_add_up_to_a_secret() {
         };
         (0..SECRET.len()).filter(is_same).count()
     };
-    // Something that looks like it is where it was, so its real place looks like an old one.
-    assert!(shown(&[(32, "12345679")], 1200, 1500) <= 4);
-    // An app can be late to say that something has moved, and even later than with its text.
-    assert!(shown(&[], 1400, 1500) <= 4);
-    assert!(shown(&[], 1600, 1800) <= 4);
+    // A text can be as wide as its window, and its place is known all the same.
+    for window in [ROOM, Rect::new(62.0, 0.0, 132.0, ROOM.h)] {
+        // Something that looks like it is where it was, so its real place looks like an old one.
+        assert_eq!(shown(window, &[(32, "12345679")], 1200, 1500), 0);
+        // An app can be late to say that something has moved, and even later than with its text.
+        assert_eq!(shown(window, &[], 1400, 1500), 0);
+        assert_eq!(shown(window, &[], 1600, 1800), 0);
+    }
 }
 
 /// As when the user of the app has it cover everything for a while.

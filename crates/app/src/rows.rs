@@ -180,6 +180,7 @@ mod tests {
             app: app.into(),
             key,
             element: None,
+            anywhere: false,
         }
     }
 
