@@ -21,8 +21,9 @@ const OUTLINE: i32 = 40;
 /// A letter's outline has at least this many steps. Less is background or a letter cut off.
 const FEWEST_STEPS: usize = 4;
 
-/// The same in other colours. The edge of a cover's pattern can pass for less.
-const FEWEST_ALIKE: usize = 12;
+/// The same in other colours. The edge of a cover's pattern can pass for less, and so can other
+/// letters of which a few rows show.
+const FEWEST_ALIKE: usize = 16;
 
 /// How much the brightness of a letter may differ from the screen and still count as alike. A cover
 /// that hardly shows takes away about as much.

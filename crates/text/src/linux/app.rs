@@ -1208,7 +1208,7 @@ async fn first_character(
     Some(low)
 }
 
-async fn character(bus: &Bus, element: &Element, at: i32) -> Result<Rect, Failure> {
+pub(super) async fn character(bus: &Bus, element: &Element, at: i32) -> Result<Rect, Failure> {
     let (x, y, w, h) = bus
         .call(element, TEXT, "GetCharacterExtents", &(at, 0u32))
         .await?;

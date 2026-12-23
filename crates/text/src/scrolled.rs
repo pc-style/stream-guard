@@ -10,8 +10,7 @@ pub(crate) type Places<T> = HashMap<T, Rect>;
 /// How far apart two places may be that count as the same.
 const SLACK: f64 = 1.5;
 
-/// How many of the texts [`next_to`] another one to ask about. Some can be in a button, for which
-/// the page doesn't name them.
+/// How many of the texts [`next_to`] another one to ask about.
 pub(crate) const NEXT: usize = 3;
 
 /// Whether the page has scrolled `text` under `bar`. `then` is from when the page last confirmed
@@ -124,19 +123,18 @@ pub(crate) fn around((x, y): (f64, f64), size: &Rect) -> Rect {
 }
 
 /// Where a text can be that went behind `bar` with both ends. The page may have moved it from there
-/// under another bar beside it, and then only that one shows. So this is as wide as the `page`, or
-/// as high when it scrolled sideways.
-pub(crate) fn behind<T: Eq + Hash>(
-    text: &T,
-    bar: &Rect,
-    page: &Rect,
-    then: &Places<T>,
-    now: &Places<T>,
-) -> Rect {
-    if shift(text, then, now).is_none_or(is_upright) {
-        Rect::new(page.x, bar.y, page.w, bar.h)
+/// under another bar, and then only that one shows. Bars that lie across the `page` have others beside
+/// them, and columns have them above and below. What could be either has both.
+pub(crate) fn behind(bar: &Rect, page: &Rect) -> Vec<Rect> {
+    const CLEARLY: f64 = 2.0;
+    let across = Rect::new(page.x, bar.y, page.w, bar.h);
+    let down = Rect::new(bar.x, page.y, bar.w, page.h);
+    if bar.w >= CLEARLY * bar.h {
+        vec![across]
+    } else if bar.h >= CLEARLY * bar.w {
+        vec![down]
     } else {
-        Rect::new(bar.x, page.y, bar.w, page.h)
+        vec![across, down]
     }
 }
 
@@ -283,14 +281,14 @@ mod tests {
 
     #[test]
     fn a_text_behind_a_bar_can_be_behind_one_beside_it() {
-        let bar = Rect::new(0.0, 0.0, 250.0, 40.0);
-        let area = behind(&"secret", &bar, &VIEW, &page(0.0), &page(105.0));
-        assert_eq!(area, Rect::new(0.0, 0.0, 600.0, 40.0));
-        let mut aside = page(0.0);
-        aside.insert("secret", Rect::new(-80.0, 120.0, 300.0, 16.0));
-        let column = Rect::new(0.0, 100.0, 100.0, 200.0);
-        let area = behind(&"secret", &column, &VIEW, &page(0.0), &aside);
-        assert_eq!(area, Rect::new(0.0, 0.0, 100.0, 400.0));
+        let (header, column) = (
+            Rect::new(100.0, 10.0, 80.0, 40.0),
+            Rect::new(20.0, 100.0, 100.0, 200.0),
+        );
+        assert_eq!(behind(&header, &VIEW), [Rect::new(0.0, 10.0, 600.0, 40.0)]);
+        assert_eq!(behind(&column, &VIEW), [Rect::new(20.0, 0.0, 100.0, 400.0)]);
+        let either = Rect::new(20.0, 100.0, 199.0, 100.0);
+        assert_eq!(behind(&either, &VIEW).len(), 2);
     }
 
     #[test]
