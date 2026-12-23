@@ -186,22 +186,25 @@ impl<'a> Judge<'a> {
             });
             looks.push((usize::MAX, Look::new(&outlines.collect::<Vec<_>>(), None)));
         }
-        let readable = looks.iter().map(|(_, look)| look.readable).max()?;
-        let (_, best) = looks.into_iter().max_by_key(|(same, _)| *same)?;
-        Some(Look { readable, ..best })
+        let (_, best) = *looks.iter().max_by_key(|(same, _)| *same)?;
+        let (_, look) = looks
+            .into_iter()
+            .max_by_key(|(same, look)| (look.readable, *same))?;
+        Some(Look {
+            covered: best.covered,
+            ..look
+        })
     }
 
-    /// Whether the output shows other text where picture `i` has a letter of a secret: there and around
-    /// it, the output shows the text of another picture that has no secret there. When picture `i` shows
-    /// that text too, the other picture may still have the secret, so it says nothing.
+    /// Whether the output shows other text where picture `i` has a letter of a secret: it shows what
+    /// another picture has there, and also what that one has on either side of it. Letters of a secret
+    /// are nowhere near in that picture. When picture `i` has the same text on either side, the other
+    /// one may still have the secret, so it says nothing.
     fn is_other_text(&self, output: &[u8], i: usize, letter: Letter) -> bool {
         let [x, y, w, h] = letter;
-        let around = [x - w, y, 3.0 * w, h];
-        let is_near = |[left, top, w, h]: Letter| {
-            left < around[0] + around[2]
-                && around[0] < left + w
-                && top < around[1] + around[3]
-                && around[1] < top + h
+        let sides = [[x - w, y, w, h], [x + w, y, w, h]];
+        let is_near = |[left, top, width, height]: Letter| {
+            left < x + 2.0 * w && x - w < left + width && top < y + h && y < top + height
         };
         self.near.iter().any(|(&j, other)| {
             let marker = self.markers[j].filter(|_| other.len() == output.len());
@@ -209,11 +212,11 @@ impl<'a> Judge<'a> {
             let Some((marker, secrets)) = marker.zip(secrets) else {
                 return false;
             };
-            let shows_text = |picture, area| shows_text_of(picture, other, area, self.width);
-            [letter, around]
-                .iter()
-                .all(|&area| shows_text(output, area))
-                && !shows_text(&self.near[&i], around)
+            let shows =
+                |picture, areas: &[Letter]| shows_text_of(picture, other, areas, self.width);
+            shows(output, &[letter])
+                && shows(output, &sides)
+                && !shows(&self.near[&i], &sides)
                 && !letters(secrets).any(|(_, letter)| is_near(marker.place(&letter)))
         })
     }
@@ -280,14 +283,21 @@ impl<'a> Judge<'a> {
     }
 }
 
-/// Whether an output shows the text that a picture has in an area, and hardly anything else. Almost half
-/// can be missing, because the engine covers parts and puts others together from several pictures.
-fn shows_text_of(output: &[u8], picture: &[u8], area: Letter, width: usize) -> bool {
-    let expected = outline((picture, area), (output, area), width);
-    let shown = outline((output, area), (picture, area), width);
-    shown.steps >= FEWEST_STEPS
-        && expected.alike * 2 > expected.steps
-        && shown.alike * 4 >= shown.steps * 3
+/// Whether an output shows the text that a picture has in some areas, and hardly anything else.
+/// Almost half can be missing, because the engine covers parts and puts others together from several
+/// pictures.
+fn shows_text_of(output: &[u8], picture: &[u8], areas: &[Letter], width: usize) -> bool {
+    let all = |a: &[u8], b: &[u8]| {
+        let outlines = areas
+            .iter()
+            .map(|&area| outline((a, area), (b, area), width));
+        outlines.fold((0, 0), |(steps, alike), o| {
+            (steps + o.steps, alike + o.alike)
+        })
+    };
+    let (expected, found) = all(picture, output);
+    let (shown, alike) = all(output, picture);
+    shown >= FEWEST_STEPS && found * 2 > expected && alike * 4 >= shown * 3
 }
 
 fn same_pixels(a: &[u8], b: &[u8]) -> usize {
@@ -643,6 +653,8 @@ mod tests {
         // Text on the screen begins with the same letter.
         let other = bars([112, 119]);
         assert_eq!(readable(other.clone(), &covered(&other)), 0);
+        // Only what is next to the letter is from there.
+        assert_eq!(readable(bars([119, 119]), &covered(&other)), 1);
         // Five of its twelve rows are missing.
         let torn = covered(&other).covered(105..140, 34..39, PAPER);
         assert_eq!(readable(other.clone(), &torn), 0);
@@ -651,9 +663,12 @@ mod tests {
         // Nothing next to the letter says whose it is.
         let alone = covered(&other).covered(118..128, 30..50, PAPER);
         assert_eq!(readable(other.clone(), &alone), 1);
-        // The second letter is the secret's.
+        // Part of an unrelated bar in its place doesn't make it that one.
+        let unrelated = Picture::page(2, 140).covered(112..114, 34..43, INK);
+        assert_eq!(readable(unrelated, &alone), 1);
+        // The second letter is the secret's, so the first one can be as well.
         let mixed = covered(&other).covered(120..122, 34..46, INK);
-        assert_eq!(readable(other, &mixed), 1);
+        assert_eq!(readable(other, &mixed), 2);
         // The secret shows through other text.
         let above = bars([115, 123]);
         let mut both = covered(&above);

@@ -764,6 +764,87 @@ fn a_later_frame_fills_doubtful_places_only_when_it_is_close() {
     assert!(!is_filled(2010));
 }
 
+/// Before and after a secret, two other lines are in its place, and each has a half of it.
+#[test]
+fn halves_of_two_lines_do_not_add_up_to_a_secret() {
+    const ROOM: Rect = Rect::new(0.0, 0.0, 512.0, 288.0);
+    const SECRET: &str = "12345678";
+    const LETTER: usize = 16;
+    let zero = Instant::now();
+    let at = |ms| zero + Duration::from_millis(ms);
+    let picture_of = |lines: &[(usize, &str)], ms| {
+        let mut frame = picture(at(ms), ROOM);
+        for (top, text) in lines {
+            for (i, letter) in text.bytes().enumerate() {
+                let shape = usize::from(letter) * 40_503;
+                for (x, y) in (0..16).flat_map(|y| (0..12).map(move |x| (x, y))) {
+                    if shape >> (y / 4 * 4 + x / 3) & 1 == 1 {
+                        let pixel = (top + y) * ROOM.w as usize + 64 + i * LETTER + x;
+                        frame.pixels[pixel * 4..][..4].fill(250);
+                    }
+                }
+            }
+        }
+        frame
+    };
+    // How many of its letters show. Readings notice only at `noticed` that it has moved.
+    let shown = |left_behind: &[(usize, &str)], noticed: u64| {
+        let truth = picture_of(&[left_behind, &[(128, SECRET)]].concat(), 1200);
+        let mut pipeline = Pipeline::new(config());
+        for frame in [
+            picture_of(&[(32, SECRET), (128, "12340000")], 300),
+            truth.clone(),
+            picture_of(&[(224, SECRET), (128, "00005678")], 1800),
+        ] {
+            let captured = frame.captured;
+            pipeline.frame(frame, captured);
+        }
+        for time in (0..3200).step_by(100) {
+            let top = match time {
+                _ if time < noticed => 32.0,
+                _ if time < 1500 => 128.0,
+                _ => 224.0,
+            };
+            let secret = Cover {
+                rect: Rect::new(62.0, top - 2.0, 132.0, 20.0),
+                reason: CoverReason::Secret(Kind::Phrase),
+                window: 1,
+                app: "Example".into(),
+                key: 1,
+                element: Some(1),
+            };
+            let set = CoverSet {
+                started: at(time),
+                asked: at(time),
+                finished: at(time + 10),
+                windows: Vec::new(),
+                covers: vec![secret],
+                out_of_view: Vec::new(),
+                edited: Vec::new(),
+                moved: Vec::new(),
+                vague: Vec::new(),
+            };
+            pipeline.reading(pipeline.rules, set);
+        }
+        let mut filler = Filler::default();
+        pipeline.next(at(2300)).unwrap().paint(&mut filler);
+        let output = pipeline.next(at(3200)).unwrap().paint(&mut filler);
+        assert_eq!(output.frame.captured, at(1200));
+        let is_same = |i: &usize| {
+            (128..144).all(|y| {
+                let from = (y * ROOM.w as usize + 64 + i * LETTER) * 4;
+                let letter = from..from + LETTER * 4;
+                output.frame.pixels[letter.clone()] == truth.pixels[letter]
+            })
+        };
+        (0..SECRET.len()).filter(is_same).count()
+    };
+    // Something that looks like it is where it was, so its real place looks like an old one.
+    assert!(shown(&[(32, "12345679")], 1200) <= 4);
+    // An app can be late to say that something has moved.
+    assert!(shown(&[], 1400) <= 4);
+}
+
 /// As when the user of the app has it cover everything for a while.
 #[test]
 fn nothing_is_filled_with_a_picture_that_was_kept_back() {

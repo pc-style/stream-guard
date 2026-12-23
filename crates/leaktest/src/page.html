@@ -141,6 +141,12 @@ function inView(element, [left, top, width, height]) {
   return element.contains(front);
 }
 
+/** What is left of a stretch without the smaller part next to an edge. */
+function larger(from, to, edge) {
+  if (to < edge - 1 || from > edge + 1) return [from, to];
+  return edge - from > to - edge ? [from, edge - 1] : [edge + 1, to];
+}
+
 /**
  * The part of a letter that is well inside the page and not behind a bar or a dragged row, and the
  * larger one when the edge of something see-through goes across it. Those edges pass for a part of a
@@ -152,14 +158,18 @@ function plain(element, { left, top, right, bottom }) {
   [right, bottom] = [Math.min(right, innerWidth - EDGE), Math.min(bottom, innerHeight - EDGE)];
   for (const bar of document.querySelectorAll('.bar')) {
     const edges = bar.getBoundingClientRect();
-    if (right <= edges.left || left > edges.right + 1 || top > edges.bottom + 1) continue;
+    if (right < edges.left - 1 || left > edges.right + 1 || top > edges.bottom + 1) continue;
     if (bar.matches('.column')) left = edges.right + 1;
-    else if (!bar.matches('.clear') || bottom - edges.bottom > edges.bottom - top) top = edges.bottom + 1;
-    else bottom = Math.min(bottom, edges.bottom - 1);
+    else if (!bar.matches('.clear')) top = edges.bottom + 1;
+    else {
+      [top, bottom] = larger(top, bottom, edges.bottom);
+      for (const edge of [edges.left, edges.right]) [left, right] = larger(left, right, edge);
+    }
   }
   for (const row of document.querySelectorAll('.row.ghost')) {
     const edges = row.getBoundingClientRect();
-    if (row.contains(element) || top > edges.bottom + 1 || bottom < edges.top - 1) continue;
+    if (row.contains(element) || right <= edges.left || left > edges.right + 1) continue;
+    if (top > edges.bottom + 1 || bottom < edges.top - 1) continue;
     if (bottom - edges.bottom > edges.top - top) top = edges.bottom + 1;
     else bottom = edges.top - 1;
   }

@@ -21,8 +21,9 @@ pub(crate) fn name(cover: &Cover) -> Name {
 /// What secrets look like where a reading has them. A picture between two readings can then be
 /// covered where the text really is, and not everywhere it may have been.
 ///
-/// This only says where a cover goes. A wrong place is no leak, because everywhere else the text may
-/// be is filled from pictures that viewers may see.
+/// This only says where one more cover goes. A wrong place is no leak, because the text stays covered
+/// where readings found it, and everywhere else it may be is filled from pictures that viewers may
+/// see.
 #[derive(Default)]
 pub(crate) struct Follower {
     known: HashMap<Name, Look>,
@@ -73,10 +74,14 @@ impl Follower {
             if frame.captured > now && self.known.contains_key(&name) {
                 continue;
             }
-            let look = all
-                .get(&name)
-                .and_then(|places| Look::new(frame, cover, places, now));
-            self.known.extend(look.map(|look| (name, look)));
+            let Some(places) = all.get(&name) else {
+                continue;
+            };
+            // What it looked like before says nothing when it can't be recognised now.
+            match Look::new(frame, cover, places, now) {
+                Some(look) => self.known.insert(name, look),
+                None => self.known.remove(&name),
+            };
         }
         all
     }

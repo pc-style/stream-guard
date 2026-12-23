@@ -235,12 +235,7 @@ impl Pipeline {
                 (*covers, doubtful) = self.sort(frame.captured, mem::take(covers));
             }
             let resting = self.resting(frame.captured);
-            let ahead = match &state {
-                State::Protected { covers } if !doubtful.is_empty() || repeats(covers) => {
-                    self.look_ahead(frame.captured)
-                }
-                _ => None,
-            };
+            let ahead = (!doubtful.is_empty()).then(|| self.look_ahead(frame.captured));
             return Some(Next {
                 starts,
                 frame,
@@ -248,7 +243,7 @@ impl Pipeline {
                 windows,
                 doubtful,
                 resting,
-                ahead,
+                ahead: ahead.flatten(),
             });
         }
         if self.filling && self.placeholder_due {
@@ -489,19 +484,6 @@ fn new_buffer(config: &Config) -> DelayBuffer {
         Duration::from_millis(config.delay_ms.into()),
         MAX_BUFFER_BYTES,
     )
-}
-
-/// Whether a secret has more than one of these.
-fn repeats(covers: &[Cover]) -> bool {
-    let name = |cover: &Cover| (cover.window, cover.key);
-    let mut rest = covers;
-    while let [first, others @ ..] = rest {
-        if others.iter().any(|other| name(other) == name(first)) {
-            return true;
-        }
-        rest = others;
-    }
-    false
 }
 
 fn is_secret(cover: &Cover) -> bool {

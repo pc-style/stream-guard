@@ -221,18 +221,27 @@ impl Timeline {
     }
 
     /// The secrets that didn't move around `captured`: the last reading before it and the first one
-    /// after it have them in the same places, and nowhere else.
+    /// after it have them in the same places, and none that is near enough to matter has them
+    /// anywhere else.
     pub fn resting(&self, captured: Instant) -> Vec<Cover> {
         let before = self.readings.iter().rfind(|r| r.finished <= captured);
         let after = self.readings.iter().find(|r| r.started >= captured);
         let (Some(before), Some(after)) = (before, after) else {
             return Vec::new();
         };
-        let places = |reading: &Entry, cover: &Cover| -> Vec<Rect> {
+        let located = self.located(captured);
+        let places = |covers: &[Cover], cover: &Cover| -> Vec<Rect> {
             let same = |c: &&Cover| (c.window, c.key) == (cover.window, cover.key);
-            reading.covers.iter().filter(same).map(|c| c.rect).collect()
+            covers.iter().filter(same).map(|c| c.rect).collect()
         };
-        let rests = |c: &&Cover| after.has_place(c) && places(before, c) == places(after, c);
+        let rests = |c: &&Cover| {
+            let known = places(&after.covers, c);
+            let near = places(&located, c);
+            after.has_place(c)
+                && places(&before.covers, c) == known
+                && !near.is_empty()
+                && near.iter().all(|place| known.contains(place))
+        };
         after.covers.iter().filter(rests).cloned().collect()
     }
 
@@ -1749,6 +1758,18 @@ mod tests {
         assert_eq!(resting(1500), [still, to, one, two]);
         // Nothing says yet that they stayed there.
         assert!(resting(2500).is_empty());
+
+        // An app can be late to say that something has moved, so the next reading matters as well.
+        let moved = [secret(1, 50.0, 130.0)];
+        let first = [secret(1, 50.0, 100.0)];
+        let readings: [(u64, u64, &[Cover]); 4] = [
+            (0, 10, &first),
+            (200, 210, &first),
+            (300, 310, &moved),
+            (1000, 1010, &moved),
+        ];
+        let timeline = timeline_with(zero, &[seen(1, room)], &readings);
+        assert!(timeline.resting(zero + ms(120)).is_empty());
     }
 
     /// Without a reading that knows where behind the bar the secret is.

@@ -44,13 +44,17 @@ The rule about replaced covers needs something to be covered before and after. A
 
 Some covers are where a reading right before or after the frame located a secret. The others are for where one may have been: a path, a column, a whole window. While a page scrolls fast, those would hide most of it. So the engine shows something else there, but only what viewers may see anyway:
 
-1. It looks for each secret whose place isn't sure. While the readings before and after a frame have a secret in the same places, the engine remembers what it looks like there. Later it finds those pixels again, also when readings only say that the secret is somewhere in the window. Then only the place where it shows gets a cover, and all others count as doubtful. After five seconds without finding a secret, it forgets it.
+1. It looks for each secret whose place isn't sure. While the readings before and after a frame have a secret in the same places, the engine remembers what it looks like there. Later it finds those pixels again, also when readings only say that the secret is somewhere in the window. Then the place where it shows gets a cover too. After five seconds without finding a secret, it forgets it.
 2. It compares the doubtful places with up to three pictures, in cells of 64 by 16 pixels, to find out how far things have moved. The first is a frame captured up to a second and a half later that is still waiting. It counts once a reading started at least 520 ms after it, another one started later than that, and none after those can find that the page had turned round by then. The second is what viewers saw last, and the third is what they saw before anything moved.
 3. Where a cell looks the same as a place in one of them, it copies the pixels from there. What is covered in that picture stays covered. The edges of a dragged row are inside of cells, so what is left is tried again in cells of 16 by 8 and 16 by 2 pixels.
 4. What is still left is covered in a few simple shapes, because many small covers look broken and could show the outline of what is under them. A place that has to be covered again within 0.3 seconds also stays covered in between, or the covers would flicker while a page scrolls.
 5. When more than 30 percent of a window is left after the first try, or more than 20 percent at the end, all of the window keeps its last picture until less than 15 percent is left, for up to three seconds. A window that can't be read doesn't.
 
-No pixel in a doubtful place comes from the frame itself. A wrong match can show an old part of the page, or put a cover next to the secret, but nothing shows that is covered in the picture it is from. The engine tries all ways up and down. Sideways it only tries the way that a secret went, so other things that move sideways are often covered or kept.
+No pixel in a doubtful place comes from the frame itself. A wrong match can show an old part of the page, or put a cover next to the secret, but nothing shows that is covered in the picture it is from.
+
+Parts of several pictures can still add up to a secret that none of them shows. So a place where a reading right before or after the frame located a secret stays covered, also when the secret seems to have gone somewhere else. One case is left: a secret that was in a place only between two readings, when text with one half of it was there before, text with the other half came after, and the engine doesn't find the secret itself.
+
+The engine tries all ways up and down. Sideways it only tries the way that a secret went, so other things that move sideways are often covered or kept.
 
 A later frame is used up to a second and a half before it would leave the delay. When the beginning of a secret is typed there while the page scrolls, less time is left to recognise it. Only a cell that looks nearly the same without the new letters can show them.
 
@@ -98,7 +102,7 @@ The OBS plugin is a source rather than a filter. It captures the screen itself, 
 - frames in which a letter can be read, and for how long
 - the share of the picture that is covered
 
-When a page scrolls, another line often has the same letter in the same place. So a letter doesn't count when it and what is next to it look like the ordinary text of another picture. In the dim text behind a see-through header, two letters of ordinary text can still pass for a secret in a single frame.
+When a page scrolls, another line often has the same letter in the same place. So a letter doesn't count when it and what is next to it look like the ordinary text of another picture. Two letters of ordinary text can still pass for a secret in a single frame, most often in the dim text behind a see-through header.
 
 One scene has no secrets and must stay uncovered. With `--unprotected`, the test checks that it notices every secret itself.
 
