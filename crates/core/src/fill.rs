@@ -530,7 +530,10 @@ fn ways(now: &Grey, before: &Grey, open: &[Open]) -> Vec<isize> {
     const DETAIL: u8 = 8;
     /// Fewer cells than this can look alike by chance.
     const CELLS: usize = 3;
+    /// A higher picture shows the same larger, so not every place in it has to be tried.
+    const HEIGHT: usize = 1080;
     let height = now.height;
+    let scale = height.div_ceil(HEIGHT);
     let mut ways = vec![0];
     let says = |open: &&Open| open.contrast > CONTRAST && !open.parts.is_empty();
     let mut cells: Vec<&Open> = open.iter().filter(says).collect();
@@ -540,31 +543,33 @@ fn ways(now: &Grey, before: &Grey, open: &[Open]) -> Vec<isize> {
             break;
         }
         // Every other row is enough.
-        let mut columns = vec![vec![0; height.div_ceil(2)]; now.detail.len()];
+        let apart = 2 * scale;
+        let mut columns = vec![vec![0; height.div_ceil(apart)]; now.detail.len()];
         for Open { cell, .. } in &cells {
             let column = cell.x.0 / CELL.0;
-            for y in (cell.y.0..cell.y.1).filter(|y| y % 2 == 0) {
+            for y in (cell.y.0..cell.y.1).filter(|y| y % apart == 0) {
                 let detail = now.detail[column][y];
-                columns[column][y / 2] = if detail < DETAIL { 0 } else { detail };
+                columns[column][y / apart] = if detail < DETAIL { 0 } else { detail };
             }
         }
-        let half = |rows: &Vec<u8>, from: usize| -> Vec<u8> {
-            rows.iter().skip(from).step_by(2).copied().collect()
+        let part = |rows: &Vec<u8>, from: usize| -> Vec<u8> {
+            rows.iter().skip(from).step_by(apart).copied().collect()
         };
         let before_columns: Vec<[Vec<u8>; 2]> = before
             .detail
             .iter()
-            .map(|rows| [half(rows, 0), half(rows, 1)])
+            .map(|rows| [part(rows, 0), part(rows, scale)])
             .collect();
         let columns: Vec<_> = columns.iter().zip(&before_columns).collect();
         let columns: Vec<_> = columns
             .into_iter()
             .filter(|(now, _)| now.iter().any(|&d| d > 0))
             .collect();
-        let score = |way: isize| -> u32 {
-            // Row `y` was row `y - way`, so an odd way leads from the even rows to the odd ones.
-            let odd = way.rem_euclid(2) as usize;
-            let back = (way + odd as isize) / 2;
+        // Of a way of this many times `scale`.
+        let score = |times: isize| -> u32 {
+            // Row `y` was row `y - way`, so an odd number leads to the rows in between.
+            let odd = times.rem_euclid(2) as usize;
+            let back = (times + odd as isize) / 2;
             let of_column = |(now, before): &(&Vec<u8>, &[Vec<u8>; 2])| {
                 let before = &before[odd];
                 let now = &now[back.max(0) as usize..];
@@ -580,21 +585,21 @@ fn ways(now: &Grey, before: &Grey, open: &[Open]) -> Vec<isize> {
             };
             columns.iter().map(of_column).sum()
         };
-        let most = height as isize - 1;
-        let mut scores: Vec<(u32, isize)> = (-most..=most).map(|way| (score(way), way)).collect();
+        let (most, one) = (((height - 1) / scale) as isize, scale as isize);
+        let mut scores: Vec<(u32, isize)> = (-most..=most).map(|n| (score(n), n * one)).collect();
         scores.sort_unstable_by(|a, b| b.cmp(a));
         let mut tried: Vec<isize> = Vec::new();
         for (_, way) in scores.into_iter().take_while(|(score, _)| *score > 0) {
-            if tried.len() < TRIES && tried.iter().all(|t| (t - way).abs() > 2) {
+            if tried.len() < TRIES && tried.iter().all(|t| (t - way).abs() > 2 * one) {
                 tried.push(way);
             }
         }
         // Rows of text look alike from line to line, so the cells decide.
         let found = |way: isize| {
             let alike = |cell: &&&Open| cell.difference(now, before, way, ALIKE).is_some();
-            cells.iter().filter(alike).count()
+            cells.iter().step_by(scale * scale).filter(alike).count()
         };
-        let near = tried.iter().flat_map(|&way| way - 1..=way + 1);
+        let near = tried.iter().flat_map(|&way| way - one..=way + one);
         let Some((CELLS.., way)) = near.map(|way| (found(way), way)).max() else {
             break;
         };

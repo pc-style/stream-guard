@@ -4,6 +4,8 @@ use pii_guard_core::{ReadError, TextReader};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod painted;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod scrolled;
 
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]

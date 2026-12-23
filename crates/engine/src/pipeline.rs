@@ -34,6 +34,10 @@ pub(crate) const EXPOSURE: Duration = Duration::from_millis(50);
 /// More painted parts than this count as one large one.
 const MOST_PARTS: usize = 500;
 
+/// How much earlier than its own delay allows a frame may help to fill another one. A secret that is
+/// being typed there has that much less time to be recognised.
+const AHEAD: Duration = Duration::from_millis(1500);
+
 /// How long after its delay a frame may still be waiting for the sink and be checked.
 const LATEST_RELEASE: Duration = Duration::from_secs(1);
 
@@ -311,7 +315,9 @@ impl Pipeline {
     /// there already.
     fn look_ahead(&mut self, captured: Instant) -> Option<(HeldFrame, Vec<Cover>)> {
         let last = self.looked_at.back().map_or(captured, |(time, _)| *time);
-        let new = self.buffer.times().filter(|&time| time > last);
+        let latest = captured + AHEAD;
+        let new = self.buffer.times();
+        let new = new.filter(|&time| time > last && time <= latest);
         let new: Vec<Instant> = new
             .filter(|&time| self.timeline.is_settled(time + EXPOSURE))
             .collect();
@@ -323,8 +329,8 @@ impl Pipeline {
             self.looked_at.push_back((time, covered));
         }
         self.looked_at.retain(|(time, _)| *time > captured);
-        let least = self.looked_at.iter().min_by(|a, b| a.1.total_cmp(&b.1));
-        let &(time, _) = least?;
+        let near = self.looked_at.iter().filter(|(time, _)| *time <= latest);
+        let &(time, _) = near.min_by(|a, b| a.1.total_cmp(&b.1))?;
         match self.verdict(time) {
             Verdict::Checked(covers) => Some((self.buffer.peek(time)?, covers)),
             Verdict::Unchecked => None,

@@ -44,7 +44,7 @@ The rule about replaced covers needs something to be covered before and after. A
 
 Some covers are where a reading right before or after the frame located a secret. The others are for where one may have been: a path, a column, a whole window. While a page scrolls fast, those would hide most of it. So the engine shows something else there, but only what viewers may see anyway:
 
-1. It compares the frame with two pictures, in cells of 64 by 16 pixels, to find out how far the page has scrolled. One is what viewers saw last. The other is a later frame that is still waiting, once a reading started at least 520 ms after it.
+1. It compares the frame with two pictures, in cells of 64 by 16 pixels, to find out how far the page has scrolled. One is what viewers saw last. The other is a frame captured up to a second and a half later that is still waiting. It counts once a reading started at least 520 ms after it and no later reading can find that the page had turned round by then.
 2. Where a cell looks the same as a place in one of them, it copies the pixels from there. What is covered in that picture stays covered.
 3. When more than a fifth of a window would still be covered, all of the window keeps its last picture, for up to three seconds. A window that can't be read doesn't.
 
@@ -121,7 +121,13 @@ Only the thing at the point is reported again, and not the box around it. So whe
 
 Some of those windows don't say that they hide everything behind them, because of round corners for example. A text that is completely behind one is covered where Chrome says it is, although nothing can confirm that. Covering the window instead would hide all of a browser whenever a small window of it is in front. So a text can be missed there in two cases: when a page moves it out from behind such a window and it lets the mouse through, and when a page moves it behind one that viewers can look through.
 
-A bar that stays at the top of a page hides text that scrolls under it. The page then shows the bar where Chrome says the text is, which looks as if the text had moved. If a part of the text still shows there, its place is right. If not, the macOS reader asks at points all over the page, close enough together to hit the text wherever it shows. When none of them finds it, it is still behind the bar. The Linux reader takes that for granted once four readings in a row have looked for the text everywhere. Both only do so for a text that the page confirmed before, and for something in front of it that is smaller than half of the page. Until then the whole window counts as doubtful.
+A bar that stays at the top of a page is in front of text that scrolls under it. The page then shows the bar where Chrome says the text is, which looks as if the text had moved. The readers believe Chrome when all of this is true:
+
+- The page confirmed the place of the text before, and has scrolled since. More of it moved the same way than fits behind the bar, and something in the bar stayed where it was.
+- The bar is smaller than half of the page.
+- The text shows nowhere else. The macOS reader asks at points all over the page, over several readings if that takes long. They are closer together than the text is wide and half of its line is high, but at least 12 points apart across and 4 down. So it can miss a very small part of a text. The Linux reader looks for the text in four readings in a row, at fewer points.
+
+Then the text is covered where Chrome says it is, because viewers may see it through the bar. Until then the whole window counts as doubtful. Nothing tells the reader when a text behind a bar begins to let the mouse through. So it can be missed when the page then moves it out from there with a `transform`.
 
 On Linux, a text can be gone before it was located. Then the place where it was read has to do. Covering the window each time would hide it whenever a list of suggestions changes. So a text can be missed when a page moves it and removes it right after.
 

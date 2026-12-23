@@ -18,6 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     iter, mem,
     ops::Range,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -32,7 +33,10 @@ use super::{
     role,
     windows::{Desktop, Shown},
 };
-use crate::painted::Painted;
+use crate::{
+    painted::Painted,
+    scrolled::{Places, has_scrolled_under},
+};
 
 /// How many points to ask at when something was painted, and how far apart they may be. Each takes
 /// about 0.1 ms, or more on a busy computer, and what shows for a moment is missed when readings
@@ -108,8 +112,8 @@ pub(super) struct Pages {
     located: HashMap<(Element, Span), Vec<Rect>>,
     /// Where in the window those texts begin, in the reading before and in this one.
     starts: [HashMap<(Element, Span), (f64, f64)>; 2],
-    /// Where in the window all texts of the latest reading begin.
-    corners: HashMap<Element, (f64, f64)>,
+    /// Where in the window all texts of the latest reading are.
+    places: Rc<Places<Element>>,
     /// When one of them moved sideways last, where to, and how far to the right.
     slid: Option<(Instant, Rect, f64)>,
     /// How long this reading took to confirm places.
@@ -139,8 +143,8 @@ struct Known {
     looks: HashMap<Span, Look>,
     /// How many times in a row it wasn't where Chromium said, and when that was last.
     misses: (u32, Option<Instant>),
-    /// Whether the page has said before where it is.
-    was_found: bool,
+    /// Where all texts in the window were when the page last said where this one is.
+    found: Option<Rc<Places<Element>>>,
     /// Whether it is behind another part of the page, such as a bar at the top.
     is_behind: bool,
     used: Instant,
@@ -188,16 +192,17 @@ impl Pages {
             let place = piece.placement.undone(&piece.frame);
             page.intersection(&place).is_some()
         };
-        let mut corners = HashMap::new();
+        let mut places = Places::new();
         for piece in contents.pieces.iter().filter(is_in_page) {
-            let now = corner(&piece.frame, window);
-            let before = self.corners.get(&piece.element);
-            if let Some(shift) = before.and_then(|before| sideways(*before, now)) {
+            let now = piece.frame.moved(-window.x, -window.y);
+            let before = self.places.get(&piece.element);
+            let shift = before.and_then(|before| sideways((before.x, before.y), (now.x, now.y)));
+            if let Some(shift) = shift {
                 self.slid = Some((Instant::now(), piece.frame, shift));
             }
-            corners.insert(piece.element.clone(), now);
+            places.insert(piece.element.clone(), now);
         }
-        self.corners = corners;
+        self.places = Rc::new(places);
         self.texts.retain(|_, text| {
             text.looks.retain(|_, look| look.used.elapsed() < FORGET);
             text.used.elapsed() < FORGET
@@ -329,7 +334,7 @@ impl Pages {
             inside: inside.clone(),
             looks: HashMap::new(),
             misses: (0, None),
-            was_found: false,
+            found: None,
             is_behind: false,
             used: now,
         };
@@ -572,7 +577,9 @@ impl Pages {
         if let Some(path) = path {
             return Some(rows(&path));
         }
-        let is_behind = self.is_behind(bus, &inside, &part).await;
+        let mut is_behind = self.is_behind(bus, window, &inside, &part).await;
+        // The page can have scrolled on meanwhile.
+        is_behind &= part.places(bus, &window.frame).await.as_ref() == Some(&places);
         if let Some(text) = self.texts.get_mut(&piece.element) {
             text.is_behind = is_behind && (text.is_behind || text.misses.0 >= TRIES);
             if text.is_behind {
@@ -585,13 +592,19 @@ impl Pages {
         Some(rows(&window.frame))
     }
 
-    /// Whether another part of the page is in front of a text that was found before. When the text
-    /// isn't anywhere else either, it is still where Chromium says.
-    async fn is_behind(&mut self, bus: &Bus, inside: &[Element], part: &Part<'_>) -> bool {
+    /// Whether the page has scrolled a text under another part of itself. When the text isn't
+    /// anywhere else either, it is where Chromium says.
+    async fn is_behind(
+        &mut self,
+        bus: &Bus,
+        window: &Shown,
+        inside: &[Element],
+        part: &Part<'_>,
+    ) -> bool {
         let text = self.texts.get(&part.piece.element);
-        if !text.is_some_and(|text| text.was_found) {
+        let Some(then) = text.and_then(|text| text.found.clone()) else {
             return false;
-        }
+        };
         let (Some(document), Some(page)) = (inside.last(), self.page()) else {
             return false;
         };
@@ -610,17 +623,26 @@ impl Pages {
                 return false;
             }
             // Up to what the two have in common.
+            let mut bar: Option<Rect> = None;
             while !inside.contains(&front) {
                 let frame = app::extents(bus, &front, false).await;
                 let above = parent(bus, &front).await;
                 let (Ok(frame), Ok(Some(above))) = (frame, above) else {
                     return false;
                 };
+                let all = bar.map_or(frame, |bar| bar.hull(&frame));
                 // Behind something as large as the page, no search would find the text.
-                if above == *element || frame.w * frame.h > page.w * page.h / 2.0 {
+                if above == *element || all.w * all.h > page.w * page.h / 2.0 {
                     return false;
                 }
+                bar = Some(all);
                 front = above;
+            }
+            let bar = bar.unwrap_or_default();
+            let bar = part.piece.placement.place(&bar);
+            let bar = bar.moved(-window.frame.x, -window.frame.y);
+            if !has_scrolled_under(element, &bar, &then, &self.places) {
+                return false;
             }
         }
         true
@@ -655,7 +677,7 @@ impl Pages {
             }
             if let Some(text) = self.texts.get_mut(&part.piece.element) {
                 text.misses = (0, None);
-                (text.was_found, text.is_behind) = (true, false);
+                (text.found, text.is_behind) = (Some(self.places.clone()), false);
             }
             return true;
         }

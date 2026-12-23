@@ -207,10 +207,18 @@ impl Timeline {
     }
 
     /// Whether a reading has begun so long after a frame captured at `captured` that it knows all
-    /// places in it.
+    /// places in it, and no later one can still find that a window had turned round by then.
     pub fn is_settled(&self, captured: Instant) -> bool {
-        let last = self.readings.back();
-        last.is_some_and(|r| r.started >= captured + PLACES_BEHIND)
+        let is_late = |r: &&Entry| r.started >= captured + PLACES_BEHIND;
+        let Some(settled) = self.readings.iter().find(is_late) else {
+            return false;
+        };
+        let mut tracks = self.tracks.values();
+        tracks.all(|track| {
+            track
+                .may_have_turned()
+                .is_none_or(|since| settled.started < since)
+        })
     }
 
     /// The windows that were open at `captured`, front to back, from the reading closest to it.
@@ -575,6 +583,21 @@ impl Track {
         }
     }
 
+    /// Whether they were in one place for longer than places are late.
+    fn has_rested(&self) -> bool {
+        self.followed - self.seen > PLACES_BEHIND
+    }
+
+    /// The start of the first reading whose paths [`Self::follow`] may still find too short.
+    fn may_have_turned(&self) -> Option<Instant> {
+        let since = if self.motion.is_some() {
+            self.seen
+        } else {
+            self.followed
+        };
+        (!self.has_rested()).then_some(since)
+    }
+
     /// Goes on to `new`, from a reading that ended at `finished`.
     fn follow(&mut self, mut new: Track, finished: Instant) -> Option<Turn> {
         let steps = pair(&self.covers, &new.covers);
@@ -593,8 +616,7 @@ impl Track {
             return None;
         }
 
-        // In one place for longer than places are late, so it had come to rest.
-        let rested = self.followed - self.seen > PLACES_BEHIND;
+        let rested = self.has_rested();
         let last = self.motion.filter(|_| !rested);
         let (unseen, seen, asked) = match last {
             Some(_) => (self.unseen, self.seen, self.seen_asked),
@@ -1609,9 +1631,45 @@ mod tests {
             &rects(&timeline, zero + ms(500)),
             a[0].rect.hull(&b[0].rect)
         ));
+    }
 
-        assert!(timeline.is_settled(zero + ms(2480)));
-        assert!(!timeline.is_settled(zero + ms(2481)));
+    #[test]
+    fn nothing_is_added_to_the_covers_of_a_settled_frame() {
+        let room = Rect::new(0.0, 0.0, 800.0, 600.0);
+        // The page goes down and up again at different speeds, and rests in between.
+        let mut y = 300.0;
+        let steps = [
+            40.0, 40.0, -10.0, -90.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 120.0, -120.0, 60.0, 0.0,
+            -60.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        let secrets = steps.map(|step| {
+            y += step;
+            [secret(1, 50.0, y), secret(2, 90.0, y + 60.0)]
+        });
+        for pause in [90u64, 170, 260, 530] {
+            let zero = Instant::now();
+            let readings: Vec<(u64, u64, &[Cover])> = (0..)
+                .step_by(pause as usize)
+                .zip(&secrets)
+                .map(|(at, secrets)| (at, at + 40, &secrets[..]))
+                .collect();
+            let end = readings.last().unwrap().0;
+            let mut settled: HashMap<u64, Vec<Rect>> = HashMap::new();
+            for count in 2..=readings.len() {
+                let timeline = timeline_with(zero, &[seen(1, room)], &readings[..count]);
+                for at in (200..end).step_by(10) {
+                    let captured = zero + ms(at);
+                    if timeline.is_settled(captured) {
+                        let covers = rects(&timeline, captured);
+                        let before = settled.entry(at).or_insert_with(|| covers.clone());
+                        assert_eq!(*before, covers, "{at} ms, readings every {pause} ms");
+                    }
+                }
+            }
+            // It doesn't take for ever.
+            let last = settled.keys().max().unwrap();
+            assert!(last + 520 + 2 * pause >= end, "readings every {pause} ms");
+        }
     }
 
     #[test]

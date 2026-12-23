@@ -12,7 +12,7 @@ use std::{
 
 use pii_guard_capture::FrameSink;
 use pii_guard_core::{
-    Content, CoverReason, CoverSet, Kind, OnSecret, ReadRequest, Reading, Rect, Run, RunId,
+    Content, Cover, CoverReason, CoverSet, Kind, OnSecret, ReadRequest, Reading, Rect, Run, RunId,
     TextReader, Timeline, Unreadable, Verdict, WindowReading,
 };
 
@@ -708,6 +708,57 @@ fn covers_an_unreadable_window_without_asking_the_user() {
     assert!(!shows(&output.frame, (110, 50)));
     assert!(!shows(&output.frame, (199, 99)));
     assert!(shows(&output.frame, (90, 50)));
+}
+
+/// A secret moves from the top to the bottom, so everything in between is doubtful.
+#[test]
+fn a_later_frame_fills_doubtful_places_only_when_it_is_close() {
+    let is_filled = |later: u64| {
+        let zero = Instant::now();
+        let at = |ms| zero + Duration::from_millis(ms);
+        let mut pipeline = Pipeline::new(Config {
+            delay_ms: 10_000,
+            ..config()
+        });
+        for ms in [500, later] {
+            pipeline.frame(picture(at(ms), DESKTOP), at(ms));
+        }
+        let rules = pipeline.rules;
+        for (time, y) in [
+            (0, 0.0),
+            (1000, 80.0),
+            (2000, 80.0),
+            (3000, 80.0),
+            (4000, 80.0),
+        ] {
+            let secret = Cover {
+                rect: Rect::new(40.0, y, 60.0, 20.0),
+                reason: CoverReason::Secret(Kind::Email),
+                window: 1,
+                app: "Example".into(),
+                key: 1,
+                element: None,
+            };
+            let set = CoverSet {
+                started: at(time),
+                asked: at(time),
+                finished: at(time + 10),
+                windows: Vec::new(),
+                covers: vec![secret],
+                out_of_view: Vec::new(),
+                edited: Vec::new(),
+                moved: Vec::new(),
+            };
+            pipeline.reading(rules, set);
+        }
+        let next = pipeline.next(at(10_500)).unwrap();
+        let output = next.paint(&mut Filler::default());
+        assert_eq!(output.frame.captured, at(500));
+        assert!(!shows(&output.frame, (60, 10)) && !shows(&output.frame, (60, 90)));
+        shows(&output.frame, (60, 50))
+    };
+    assert!(is_filled(2000));
+    assert!(!is_filled(2010));
 }
 
 #[test]

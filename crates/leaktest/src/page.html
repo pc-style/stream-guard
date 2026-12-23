@@ -19,6 +19,9 @@
   .editor { padding: 18px 22px; background: #1f2430; color: #cbccc6; border-radius: 8px; }
   .editor pre { margin: 0; font: 16px/1.6 "DejaVu Sans Mono", Consolas, Menlo, monospace; }
   .bar { position: fixed; left: 200px; right: 0; top: 0; height: 90px; padding: 28px 40px; background: #2c2b28; color: #fff; }
+  .clear { background: rgb(44 43 40 / 60%); }
+  .row { position: relative; width: 640px; margin-bottom: 8px; padding: 14px 18px; background: #fff; border: 1px solid #c9c4b8; border-radius: 8px; }
+  .ghost { z-index: 1; pointer-events: none; }
   .toast { position: fixed; right: 24px; top: 24px; width: 380px; padding: 16px 20px; background: #fff; border: 1px solid #c9c4b8; border-radius: 10px; }
   .toast p { margin: 0; }
   .tip { position: absolute; padding: 7px 12px; background: #2c2b28; color: #fff; border-radius: 6px; font-size: 15px; }
@@ -126,13 +129,22 @@ function inView(element, box) {
   const x = box.x + box.width / 2;
   const y = box.y + box.height / 2;
   if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
-  return element.contains(document.elementFromPoint(x, y));
+  const front = document.elementsFromPoint(x, y).find(other => !other.matches('.clear'));
+  // The edge of something see-through passes for a part of a letter.
+  const isAcross = [...document.querySelectorAll('.clear')].some(other => {
+    const { bottom } = other.getBoundingClientRect();
+    return box.top <= bottom + 1 && box.bottom >= bottom - 1;
+  });
+  if (isAcross) return false;
+  // The page doesn't say where this shows. The scene keeps everything else behind it.
+  return element.closest('.ghost') !== null || element.contains(front);
 }
 
-/** The part of a letter that is inside the page. Past its edge, the end of a cover passes for one. */
+/** The part of a letter that is well inside the page. The page's edge passes for a part of one. */
 function plain({ left, top, right, bottom }) {
-  const [x, y] = [Math.max(left, 0), Math.max(top, 0)];
-  const [width, height] = [Math.min(right, innerWidth) - x, Math.min(bottom, innerHeight) - y];
+  const EDGE = 4;
+  const [x, y] = [Math.max(left, EDGE), Math.max(top, EDGE)];
+  const [width, height] = [Math.min(right, innerWidth - EDGE) - x, Math.min(bottom, innerHeight - EDGE) - y];
   return [x, y, width, height].map(v => Math.round(v * 100) / 100);
 }
 
@@ -237,6 +249,29 @@ async function glide(distance, ms, ease = t => t) {
   await animate(ms, t => scrollTo(0, Math.round(from + distance * ease(t))));
 }
 
+/** Scrolls a secret under a bar that stays at the top. */
+async function underBar(className) {
+  longPage();
+  stage.append(el('div', { className }, 'A bar that stays in place'));
+  await sleep(800);
+  // The page stops with a secret in view, and then with that one behind the bar.
+  const line = secrets[4].element.parentElement;
+  // Nothing shines through it when it is in front of another one.
+  line.style.background = '#f4f2ec';
+  for (const goal of [400, 30]) {
+    await glide(Math.round(line.getBoundingClientRect().top) - goal, 350, easeOut);
+    await sleep(goal === 30 ? 2500 : 900);
+  }
+  // The line comes out from there and goes back.
+  const slide = y => { line.style.transform = `translateY(${Math.round(y)}px)`; };
+  await animate(250, t => slide(130 * easeOut(t)));
+  await sleep(700);
+  await animate(250, t => slide(130 * (1 - t)));
+  await sleep(700);
+  await glide(-700, 350, easeOut);
+  await sleep(700);
+}
+
 async function type(target, text) {
   target.focus();
   for (const key of text) {
@@ -298,26 +333,29 @@ const scenes = {
     }
   },
 
-  async 'under a header'() {
-    longPage();
-    stage.append(el('div', { className: 'bar' }, 'The bar of a page that stays in place'));
-    await sleep(800);
-    // The page stops with a secret in view, and then with that one behind the bar.
-    const line = secrets[4].element.parentElement;
-    // Nothing shines through it when it is in front of another one.
-    line.style.background = '#f4f2ec';
-    for (const goal of [400, 30]) {
-      await glide(Math.round(line.getBoundingClientRect().top) - goal, 350, easeOut);
-      await sleep(goal === 30 ? 2500 : 900);
-    }
-    // The line comes out from there and goes back.
-    const slide = y => { line.style.transform = `translateY(${Math.round(y)}px)`; };
-    await animate(250, t => slide(130 * easeOut(t)));
-    await sleep(700);
-    await animate(250, t => slide(130 * (1 - t)));
-    await sleep(700);
-    await glide(-700, 350, easeOut);
-    await sleep(700);
+  'under a header': () => underBar('bar'),
+
+  'under a clear header': () => underBar('bar clear'),
+
+  async 'rows trade places'() {
+    const row = (...parts) => el('div', { className: 'row' }, ...parts);
+    const rows = [
+      row('Water the plants'),
+      row('Write to ', hidden(SECRET.email2)),
+      row('Bring the chairs back to the hall'),
+      row('Paint the shelf in the kitchen'),
+      row('Order rye bread for Friday'),
+    ];
+    show(title('This week'), ...rows, prose(0), prose(1));
+    await sleep(1200);
+    const [own, other] = [rows[1], rows[3]];
+    const down = other.offsetTop - own.offsetTop;
+    own.classList.add('ghost');
+    await animate(400, t => {
+      own.style.transform = `translateY(${Math.round(down * easeOut(t))}px)`;
+      other.style.transform = `translateY(${Math.round(-down * easeOut(t))}px)`;
+    });
+    await sleep(3000);
   },
 
   async typing() {

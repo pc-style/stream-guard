@@ -8,6 +8,7 @@
 use std::{
     collections::HashMap,
     iter, mem,
+    rc::Rc,
     sync::LazyLock,
     thread,
     time::{Duration, Instant},
@@ -20,6 +21,7 @@ use super::{
     piece::{Piece, SPECK},
     turns::Turns,
 };
+use crate::scrolled::{Places, has_scrolled_under};
 
 /// At how many points to ask about what was painted, and for how long at most. What shows for a
 /// moment is missed when readings take long. The next reading asks at others.
@@ -56,6 +58,10 @@ const FORGET: Duration = Duration::from_secs(5);
 /// How far from its edge a button or field shows itself, in points.
 const EDGE: f64 = 3.0;
 
+/// Which part of its first and last letter to ask about to confirm a text.
+const FIRST: f64 = 0.25;
+const LAST: f64 = 0.75;
+
 type Point = (f64, f64);
 
 /// The page that a piece is in.
@@ -81,22 +87,14 @@ pub(super) fn refresh(
     let areas: Vec<Rect> = areas.filter_map(|a| a.intersection(&page.frame)).collect();
     let size: f64 = areas.iter().map(|area| area.w * area.h).sum();
     let apart = (size / count).sqrt().clamp(APART.0, APART.1);
-    let (across, down) = (apart * WIDER.sqrt(), apart / WIDER.sqrt());
-    ask(page, &areas, front, (across, down), round, longest, limits);
+    let apart = (apart * WIDER.sqrt(), apart / WIDER.sqrt());
+    let mut points = spread(&areas, front, apart, round);
+    ask(page, &mut points, longest, limits);
 }
 
-/// Asks what is at evenly spread points, at others in each `round`. Returns which part of them there
-/// was time for.
-fn ask(
-    page: &Page,
-    areas: &[Rect],
-    front: &[Rect],
-    (across, down): (f64, f64),
-    round: u32,
-    longest: Duration,
-    limits: Limits,
-) -> f64 {
-    let started = Instant::now();
+/// Points that are evenly spread over some areas, others in each `round`. Leaves out what is behind
+/// the windows in `front`.
+fn spread(areas: &[Rect], front: &[Rect], (across, down): (f64, f64), round: u32) -> Vec<Point> {
     // The fractions of these multiples fill a square evenly, however many there are.
     let shift = |factor: f64| (f64::from(round) * factor).fract();
     let (shift_x, shift_y) = (shift(0.754_877_666), shift(0.569_840_291));
@@ -111,24 +109,25 @@ fn ask(
         }
     }
     points.retain(|point| !front.iter().any(|window| holds(window, *point)));
-    if points.is_empty() {
-        return 1.0;
-    }
-    let mut asked = 0;
     // Not one row after the other, because the time may only be enough for some of them.
-    for step in 0..STEPS {
-        for &(x, y) in points.iter().skip(step).step_by(STEPS) {
-            if started.elapsed() >= longest {
-                break;
-            }
-            asked += 1;
-            // Only for the effect on the page. An app that doesn't answer is noticed when it is
-            // read.
-            let _ = page.app.at(x, y, limits);
-        }
+    let rounds = (0..STEPS).flat_map(|step| points.iter().skip(step).step_by(STEPS));
+    rounds.copied().collect()
+}
+
+/// Asks what is at these points, only for the effect that has on the page. Leaves those that there
+/// was no time for.
+fn ask(page: &Page, points: &mut Vec<Point>, longest: Duration, limits: Limits) {
+    if points.is_empty() {
+        return;
     }
+    let started = Instant::now();
+    let is_asked = |point: &&Point| {
+        // An app that doesn't answer is noticed when it is read.
+        started.elapsed() < longest && at(page, **point, limits).is_ok()
+    };
+    let asked = points.iter().take_while(is_asked).count();
+    points.drain(..asked);
     thread::sleep(ANSWER);
-    f64::from(asked) / points.len() as f64
 }
 
 /// What helps to confirm places.
@@ -143,15 +142,42 @@ pub(super) struct Checks {
     /// at the points that were painted there finds it, unless it lets the mouse through. Such a text
     /// can't be confirmed, so each has to be confirmed once before it may wait for its turn.
     hidden: Turns<Element>,
-    /// The texts that the page itself has said the place of, and when a reading last came across
-    /// each.
-    found: HashMap<Element, Instant>,
-    /// Those that are behind another part of the page, such as a bar at the top. Each with how much
-    /// of the page was searched for it since it is there, and the last reading that did so.
-    behind: HashMap<Element, (f64, u32)>,
-    /// The number of this reading, and what was painted not long before it.
+    /// Where all texts in the pages of each window are, in this reading.
+    places: HashMap<u32, Rc<Places<Element>>>,
+    /// The texts that the page itself has said the place of.
+    found: HashMap<Element, Found>,
+    /// Those that are behind another part of the page, such as a bar at the top.
+    behind: HashMap<Element, Behind>,
+    /// The number of this reading, and what was painted since the one before it.
     round: u32,
     painted: Option<Vec<Rect>>,
+}
+
+struct Found {
+    /// When a reading last came across it.
+    seen: Instant,
+    /// Where all texts in the window were when the page last said where this one is.
+    places: Rc<Places<Element>>,
+}
+
+/// The search for a text that is behind something, over several readings.
+struct Behind {
+    /// Where Chromium has the text, and what is in front of its last letter there.
+    place: Rect,
+    last: Option<Rect>,
+    /// The points in the page that weren't asked about since something was last painted there.
+    left: Vec<Point>,
+    /// The last reading that went on with it.
+    round: u32,
+}
+
+/// Something else than a text that shows at one of its ends.
+struct InFront {
+    shown: Element,
+    point: Point,
+    is_last: bool,
+    /// Whether the text shows at its other end.
+    is_there: bool,
 }
 
 struct Confirmed {
@@ -197,8 +223,7 @@ struct Mark {
 
 impl Checks {
     /// Forgets the places where something was painted since the last reading.
-    /// `recent` is what was painted a little earlier as well.
-    pub(super) fn start_reading(&mut self, painted: Option<&[Rect]>, recent: Option<Vec<Rect>>) {
+    pub(super) fn start_reading(&mut self, painted: Option<&[Rect]>) {
         let is_painted = |area: &Rect| {
             painted.is_none_or(|parts| parts.iter().any(|part| part.intersection(area).is_some()))
         };
@@ -206,12 +231,23 @@ impl Checks {
             .retain(|_, known| !known.watched.iter().any(is_painted));
 
         self.hidden.start_reading(Instant::now());
-        self.found.retain(|_, seen| seen.elapsed() < FORGET);
+        self.found.retain(|_, text| text.seen.elapsed() < FORGET);
+        self.places.clear();
         // One that wasn't looked for in the last reading can have gone anywhere since.
         let last = self.round;
-        self.behind.retain(|_, (_, round)| *round == last);
+        self.behind.retain(|_, search| search.round == last);
         self.round = last.wrapping_add(1);
-        self.painted = recent;
+        self.painted = painted.map(<[Rect]>::to_vec);
+    }
+
+    /// Takes note of what this reading says about the texts in the pages of a window.
+    pub(super) fn note_places(&mut self, window: u32, pieces: &[Piece]) {
+        let places = pieces.iter().filter_map(|piece| {
+            let page = piece.page.as_ref()?.frame;
+            let place = piece.whole?.moved(-page.x, -page.y);
+            Some((piece.element.clone(), place))
+        });
+        self.places.insert(window, Rc::new(places.collect()));
     }
 
     /// The same as [`Self::confirm`] for a piece that is completely behind another window. One that
@@ -272,23 +308,18 @@ impl Checks {
         front: Front,
         limits: Limits,
     ) -> Check {
-        if let Some(seen) = self.found.get_mut(&piece.element) {
-            *seen = Instant::now();
+        if let Some(text) = self.found.get_mut(&piece.element) {
+            text.seen = Instant::now();
         }
-        if let Some((_, round)) = self.behind.get_mut(&piece.element) {
-            *round = self.round;
+        if let Some(search) = self.behind.get_mut(&piece.element) {
+            search.round = self.round;
         }
         // Text without a place of its own is covered with everything around it.
         if piece.whole.is_none() {
             return Check::There;
         }
         if self.is_confirmed(&piece.element, &piece.frame, front) {
-            let is_behind = self.behind.contains_key(&piece.element);
-            return if is_behind {
-                Check::Behind
-            } else {
-                Check::There
-            };
+            return Check::There;
         }
         let is_text = piece.is_text && !places.is_empty();
         let corner = (piece.frame.x, piece.frame.y);
@@ -304,7 +335,7 @@ impl Checks {
                 let point = if is_text {
                     // A text that moved by less than its length still shows at one of its ends, but
                     // not at the other. Where an end is out of view, that of the part has to do.
-                    let part = if side == 0 { 0.25 } else { 0.75 };
+                    let part = if side == 0 { FIRST } else { LAST };
                     let point = piece.end(side == 1, limits).map(|end| part_of(&end, part));
                     let point = point.filter(shows);
                     is_whole &= point.is_some();
@@ -320,11 +351,13 @@ impl Checks {
                     Some(sides(&piece.frame)[side]).filter(shows)
                 };
                 let Some(point) = point else { break };
+                let mut other = None;
                 match self.shown_at(page, &piece.element, point, limits) {
                     Ok(Some(Shown::Itself)) => {
                         is_there = true;
                         break;
                     }
+                    Ok(Some(Shown::Other(shown))) => other = Some(shown),
                     // Then the text is where the control has it, so the place of that is what
                     // counts.
                     Ok(Some(Shown::Control(control))) => {
@@ -339,7 +372,7 @@ impl Checks {
                             };
                         }
                         if check == Check::There && is_whole {
-                            self.note_found(piece);
+                            self.note_found(piece, front);
                             self.remember(page, &piece.element, piece.frame, front);
                         }
                         return check;
@@ -350,8 +383,14 @@ impl Checks {
                 match notices(page, point, tries, limits, || piece.follow(limits)) {
                     Now::Moved => {}
                     Now::Away => return Check::Away,
-                    Now::Same if is_text => {
-                        let check = self.behind(page, piece, front, limits);
+                    Now::Same if is_text && let Some(shown) = other => {
+                        let other = InFront {
+                            shown,
+                            point,
+                            is_last: side == 1,
+                            is_there,
+                        };
+                        let check = self.behind(page, piece, other, front, limits);
                         if check != Check::Lost {
                             self.remember(page, &piece.element, piece.frame, front);
                         }
@@ -362,7 +401,7 @@ impl Checks {
             }
         }
         if is_there && is_whole {
-            self.note_found(piece);
+            self.note_found(piece, front);
             self.remember(page, &piece.element, piece.frame, front);
         }
         // Behind such a window the page can't say anything about it, so Chromium has to be right.
@@ -374,53 +413,106 @@ impl Checks {
         }
     }
 
-    fn note_found(&mut self, piece: &Piece) {
-        self.found.insert(piece.element.clone(), Instant::now());
+    fn note_found(&mut self, piece: &Piece, front: Front) {
         self.behind.remove(&piece.element);
+        if let Some(places) = self.places.get(&front.window) {
+            let found = Found {
+                seen: Instant::now(),
+                places: places.clone(),
+            };
+            self.found.insert(piece.element.clone(), found);
+        }
     }
 
-    /// Checks a text when something else shows at one of its ends. Another part of the page can be in
-    /// front of it, such as a bar at the top. Then either the rest of the text shows where Chromium
-    /// says, or it shows nowhere in the page.
-    fn behind(&mut self, page: &Page, piece: &mut Piece, front: Front, limits: Limits) -> Check {
+    /// Checks a text when something else shows at one of its ends. The page can have scrolled it
+    /// under another part of itself, such as a bar at the top. Then the text shows nowhere else in the
+    /// page.
+    fn behind(
+        &mut self,
+        page: &Page,
+        piece: &mut Piece,
+        other: InFront,
+        front: Front,
+        limits: Limits,
+    ) -> Check {
         let before = self.behind.remove(&piece.element);
-        let Ok(Some((point, shows))) = self.in_front(page, piece, front, limits) else {
+        let Ok(around) = around(&piece.element, limits) else {
             return Check::Lost;
         };
-        let mut searched = 1.0;
-        if !shows {
-            // One that lets the mouse through can't be found anywhere.
-            if !self.found.contains_key(&piece.element) {
-                return Check::Lost;
+        let Ok(Some(bar)) = bar(page, &around, other.shown, limits) else {
+            return Check::Lost;
+        };
+        let mut shows = other.is_there;
+        let last = before.as_ref().filter(|before| before.place == piece.frame);
+        let mut last = last.and_then(|before| before.last);
+        // The first letter was asked about before the last one.
+        if !other.is_last && last.is_none() {
+            let end = piece.end(true, limits).map(|end| part_of(&end, LAST));
+            let end = end.filter(|&point| {
+                holds(&page.frame, point)
+                    && holds(&piece.frame, point)
+                    && front.lets_ask(page, point, limits)
+            });
+            let shown = end.map(|end| self.shown_at(page, &piece.element, end, limits));
+            match shown {
+                Some(Ok(Some(Shown::Itself))) => shows = true,
+                Some(Ok(Some(Shown::Other(shown)))) => {
+                    match self::bar(page, &around, shown, limits) {
+                        Ok(Some(bar)) => last = Some(bar),
+                        _ => return Check::Lost,
+                    }
+                }
+                Some(_) => return Check::Lost,
+                None => {}
             }
-            searched = self.search(page, piece, before.map(|b| b.0), front, limits);
-            self.behind
-                .insert(piece.element.clone(), (searched, self.round));
+        }
+        let found = self.found.get(&piece.element);
+        let Some((found, now)) = found.zip(self.places.get(&front.window)) else {
+            return Check::Lost;
+        };
+        let is_over = |bar: Rect| {
+            let bar = bar.moved(-page.frame.x, -page.frame.y);
+            has_scrolled_under(&piece.element, &bar, &found.places, now)
+        };
+        if !iter::once(bar).chain(last).all(is_over) {
+            return Check::Lost;
+        }
+        let mut is_searched = true;
+        if !shows {
+            let before = before.map(|before| before.left);
+            let mut left = self.to_search(page, piece, before, front, limits);
+            ask(page, &mut left, SEARCH.1, limits);
+            is_searched = left.is_empty();
+            let search = Behind {
+                place: piece.frame,
+                last,
+                left,
+                round: self.round,
+            };
+            self.behind.insert(piece.element.clone(), search);
             // The page answers one question after the other, so then it has answered all of those.
-            let answer = self.answer_at(page, &piece.element, point, limits);
+            let answer = self.answer_at(page, &piece.element, other.point, limits);
             if !matches!(answer, Ok(Some(_))) {
                 return Check::Lost;
             }
         }
         // By now Chromium knows where the text is, if the page found it.
-        let now = notices(page, point, 0, limits, || piece.follow(limits));
-        match now {
-            Now::Same if shows => Check::There,
-            Now::Same if searched >= 1.0 => Check::Behind,
+        match notices(page, other.point, 0, limits, || piece.follow(limits)) {
+            Now::Same if is_searched => Check::There,
             _ => Check::Lost,
         }
     }
 
-    /// Asks about points that are so close together that one of them hits a text, if that shows.
-    /// Returns which part of the page was searched by now, when it was `before` in the last reading.
-    fn search(
+    /// The points to ask about to find a text wherever it shows. `before` holds those that are left
+    /// from the last reading.
+    fn to_search(
         &self,
         page: &Page,
         piece: &Piece,
-        before: Option<f64>,
+        before: Option<Vec<Point>>,
         front: Front,
         limits: Limits,
-    ) -> f64 {
+    ) -> Vec<Point> {
         /// Less than the size of the text, because a part of it can be behind something.
         const PART: (f64, f64) = (0.8, 0.4);
         let size = piece.whole.unwrap_or(piece.frame);
@@ -428,71 +520,19 @@ impl Checks {
         let apart = (size.w.min(page.frame.w) * PART.0, line * PART.1);
         let apart = (apart.0.max(APART.0), apart.1.max(4.0));
         let whole = [page.frame];
-        let areas = match (&self.painted, before) {
-            (Some(painted), Some(1.0..)) => painted,
+        let areas = match (&self.painted, &before) {
+            (Some(painted), Some(_)) => painted,
             _ => &whole[..],
         };
         let areas = areas.iter().filter_map(|a| a.intersection(&page.frame));
         let areas: Vec<Rect> = areas.collect();
-        let asked = ask(page, &areas, front.all, apart, self.round, SEARCH.1, limits);
-        match before {
-            Some(before) if before < 1.0 => before + asked,
-            _ => asked,
-        }
-    }
-
-    /// Whether another part of the page is in front of a text. Returns a point of the text, and
-    /// whether the text shows there.
-    fn in_front(
-        &mut self,
-        page: &Page,
-        piece: &Piece,
-        front: Front,
-        limits: Limits,
-    ) -> Result<Option<(Point, bool)>, Stop> {
-        const DEEPEST: usize = 256;
-        let mut around = Vec::new();
-        let mut next = Look::at(&piece.element, limits)?.parent;
-        while let Some(element) = next.filter(|_| around.len() < DEEPEST) {
-            next = Look::at(&element, limits)?.parent;
-            around.push(element);
-        }
-        let mut found_at = None;
-        for (is_last, part) in [(false, 0.25), (false, 0.5), (true, 0.5), (true, 0.75)] {
-            let point = piece.end(is_last, limits).map(|end| part_of(&end, part));
-            let point = point.filter(|&point| {
-                holds(&page.frame, point)
-                    && holds(&piece.frame, point)
-                    && front.lets_ask(page, point, limits)
-            });
-            let Some(point) = point else { continue };
-            let Some(mut found) = self.answer_at(page, &piece.element, point, limits)? else {
-                return Ok(None);
-            };
-            if shown(found.clone(), &piece.element, limits)?.is_some() {
-                found_at = Some((point, true));
-                continue;
-            }
-            // Then the text itself has gone.
-            if around.contains(&found) {
-                return Ok(None);
-            }
-            // Up to what the two have in common.
-            while !around.contains(&found) {
-                let look = Look::at(&found, limits)?;
-                let size = look.frame.map_or(0.0, |frame| frame.w * frame.h);
-                // Behind something as large as the page, no search would find the text.
-                if size > page.frame.w * page.frame.h / 2.0 {
-                    return Ok(None);
-                }
-                let Some(parent) = look.parent else {
-                    return Ok(None);
-                };
-                found = parent;
-            }
-            found_at = found_at.or(Some((point, false)));
-        }
-        Ok(found_at)
+        let mut points = spread(&areas, front.all, apart, self.round);
+        let is_left = |&point: &Point| {
+            holds(&page.frame, point)
+                && !areas.iter().chain(front.all).any(|area| holds(area, point))
+        };
+        points.extend(before.into_iter().flatten().filter(is_left));
+        points
     }
 
     /// Whether a link or button is where Chromium says.
@@ -554,8 +594,7 @@ impl Checks {
         Ok(Check::There)
     }
 
-    /// What the page itself says about a point inside of an element. `None` when that is neither
-    /// this element nor a link or button around it.
+    /// What the page itself says about a point inside of an element.
     fn shown_at(
         &mut self,
         page: &Page,
@@ -564,7 +603,7 @@ impl Checks {
         limits: Limits,
     ) -> Result<Option<Shown>, Stop> {
         let found = self.answer_at(page, element, point, limits)?;
-        found.map_or(Ok(None), |found| shown(found, element, limits))
+        found.map(|found| shown(found, element, limits)).transpose()
     }
 
     /// What the page itself says is at a point inside of an element.
@@ -642,8 +681,6 @@ pub(super) enum Check {
     There,
     /// It was there, and has scrolled out of view since it was read.
     Away,
-    /// It doesn't show, because another part of the page is in front of it.
-    Behind,
     /// It may be anywhere in the window.
     Lost,
 }
@@ -761,18 +798,60 @@ fn at(page: &Page, (x, y): Point, limits: Limits) -> Result<Option<Element>, Sto
 
 /// What showed at a point inside of an element.
 enum Shown {
+    /// Something else.
+    Other(Element),
     /// The element, or a part of it, such as the text in a field.
     Itself,
     /// A link or button around it. Chromium gives that for some of the text in them.
     Control(Element),
 }
 
-fn shown(found: Element, element: &Element, limits: Limits) -> Result<Option<Shown>, Stop> {
+fn shown(found: Element, element: &Element, limits: Limits) -> Result<Shown, Stop> {
     if is_in(&found, element, limits)? {
-        return Ok(Some(Shown::Itself));
+        return Ok(Shown::Itself);
     }
     let is_around = Look::at(&found, limits)?.is_control && is_in(element, &found, limits)?;
-    Ok(is_around.then_some(Shown::Control(found)))
+    Ok(if is_around {
+        Shown::Control(found)
+    } else {
+        Shown::Other(found)
+    })
+}
+
+/// Everything an element is in.
+fn around(element: &Element, limits: Limits) -> Result<Vec<Element>, Stop> {
+    const DEEPEST: usize = 256;
+    let mut around = Vec::new();
+    let mut next = Look::at(element, limits)?.parent;
+    while let Some(element) = next.filter(|_| around.len() < DEEPEST) {
+        next = Look::at(&element, limits)?.parent;
+        around.push(element);
+    }
+    Ok(around)
+}
+
+/// The place of the part of the page that `shown` is in and a text isn't. `around` is everything the
+/// text is in. `None` when that holds what is shown, because then the text itself has gone, and when
+/// it is so large that no search would find the text.
+fn bar(
+    page: &Page,
+    around: &[Element],
+    mut shown: Element,
+    limits: Limits,
+) -> Result<Option<Rect>, Stop> {
+    let mut bar: Option<Rect> = None;
+    while !around.contains(&shown) {
+        let look = Look::at(&shown, limits)?;
+        bar = look.frame.into_iter().chain(bar).reduce(|a, b| a.hull(&b));
+        if bar.is_some_and(|bar| bar.w * bar.h > page.frame.w * page.frame.h / 2.0) {
+            return Ok(None);
+        }
+        let Some(parent) = look.parent else {
+            return Ok(None);
+        };
+        shown = parent;
+    }
+    Ok(bar)
 }
 
 /// Whether an element is another one or a part of it.

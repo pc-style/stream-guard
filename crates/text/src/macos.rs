@@ -203,8 +203,7 @@ impl TextReader for Reader {
         self.latest.clear();
         self.shown.clear();
         let elements = mem::take(&mut self.elements);
-        self.checks
-            .start_reading(request.painted.as_deref(), job.painted.clone());
+        self.checks.start_reading(request.painted.as_deref());
         let mut readings = Vec::with_capacity(windows.len());
         for window in windows {
             let answer = answers.remove(&window.id);
@@ -214,7 +213,10 @@ impl TextReader for Reader {
                 answer.content
             });
             let content = match content {
-                Ok(pieces) => Content::Text(self.runs(pieces, &elements)),
+                Ok(pieces) => {
+                    self.checks.note_places(window.id, &pieces);
+                    Content::Text(self.runs(pieces, &elements))
+                }
                 Err(reason) => Content::Unreadable(reason),
             };
             readings.push(WindowReading {
@@ -277,9 +279,6 @@ impl TextReader for Reader {
                 let known = places.as_deref().unwrap_or_default();
                 self.checks.confirm(page, &mut now, known, front, limits)
             };
-            if check == Check::Behind && now.trail.is_empty() {
-                return Some(Vec::new());
-            }
             let from = piece.whole.filter(|_| !now.trail.is_empty());
             if let Some(from) = &from
                 && check != Check::Lost

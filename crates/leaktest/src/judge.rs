@@ -5,7 +5,7 @@
 //! unprotected picture of the same moment: a letter is readable when its outline is still there.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -19,6 +19,13 @@ const OUTLINE: i32 = 40;
 
 /// A letter's outline has at least this many steps. Less is background or a letter cut off.
 const FEWEST_STEPS: usize = 4;
+
+/// The same in other colours. The edge of a cover's pattern can pass for less.
+const FEWEST_ALIKE: usize = 12;
+
+/// How much the brightness of a letter may differ from the screen and still count as alike. A cover
+/// that hardly shows takes away about as much.
+const ALIKE: i32 = 8;
 
 /// The side of one of the marker's squares, and the marker's place on the page.
 const SQUARE: usize = 6;
@@ -129,45 +136,80 @@ impl<'a> Judge<'a> {
 
         let letters = secrets.iter().enumerate().flat_map(|(i, letters)| {
             let letters = letters.iter().enumerate();
-            letters.filter_map(move |(j, letter)| Some((i, j, (*letter)?)))
+            letters.filter_map(move |(j, letter)| Some(((i, j), (*letter)?)))
         });
-        let (mut reported, mut on_screen, mut readable) = (0, 0, 0);
-        for (i, j, letter) in letters {
-            reported += 1;
-            let here = (output, marker.place(&letter));
-            let (steps, kept, same) = match screen {
-                Some(screen) => outline((screen, here.1), here, self.width),
-                // Without any picture of the letter, anything drawn there counts.
-                None => outline(
-                    self.elsewhere(i, j, &letter).unwrap_or(here),
-                    here,
-                    self.width,
-                ),
-            };
-            if steps >= FEWEST_STEPS {
-                on_screen += 1;
-                // A third of a letter is often enough to guess it. Behind a see-through cover all
-                // of it is still there. Other text in its place has a few of the steps by chance.
-                readable += usize::from(same * 3 >= steps || kept == steps);
-            }
-        }
+        let outlines: Vec<((usize, usize), Outline)> = match screen {
+            Some(screen) => letters
+                .map(|(which, letter)| {
+                    let place = marker.place(&letter);
+                    (which, outline((screen, place), (output, place), self.width))
+                })
+                .collect(),
+            None => letters
+                .map(|(which, letter)| {
+                    let here = (output, marker.place(&letter));
+                    (
+                        which,
+                        self.compare_elsewhere(captured, which, &letter, here),
+                    )
+                })
+                .collect(),
+        };
+        let shown = outlines.iter().filter(|(_, o)| o.steps >= FEWEST_STEPS);
+        // A third of a letter is often enough to guess it. Other text in its place has a few of the
+        // steps by chance, and more when the colours only have to be alike. So then the letter next to
+        // it has to show as well, as it does behind a see-through cover.
+        let seen: HashSet<(usize, usize)> = shown
+            .clone()
+            .filter(|(_, o)| o.steps >= FEWEST_ALIKE)
+            .filter(|(_, o)| o.alike * 3 >= o.steps || o.kept * 5 >= o.steps * 4)
+            .map(|(which, _)| *which)
+            .collect();
+        let has_next = |(i, j): (usize, usize)| {
+            seen.contains(&(i, j + 1)) || j > 0 && seen.contains(&(i, j - 1))
+        };
+        let is_readable = |(which, o): &&((usize, usize), Outline)| {
+            o.same * 3 >= o.steps || seen.contains(which) && has_next(*which)
+        };
         Some(Look {
-            reported,
-            on_screen,
-            readable,
+            reported: outlines.len(),
+            on_screen: shown.clone().count(),
+            readable: shown.filter(is_readable).count(),
             covered,
         })
     }
 
-    /// A picture that shows a letter in another place, and where.
-    fn elsewhere(&self, i: usize, j: usize, letter: &Letter) -> Option<(&[u8], Letter)> {
-        self.near.iter().find_map(|(&at, pixels)| {
-            let marker = self.markers[at].as_ref()?;
+    /// Compares the output with the closest picture that shows a letter in another place. Without
+    /// one, anything drawn there counts as the letter.
+    fn compare_elsewhere(
+        &mut self,
+        captured: Instant,
+        (i, j): (usize, usize),
+        letter: &Letter,
+        here: (&[u8], Letter),
+    ) -> Outline {
+        let height = here.0.len() / 4 / self.width;
+        let places = self.markers.iter().enumerate().filter_map(|(at, marker)| {
+            let marker = marker.as_ref()?;
             let secrets = self.layouts.get(&(marker.tab, marker.n))?;
             let other = (*secrets.get(i)?.get(j)?)?;
             let is_whole = (2..4).all(|i| (other[i] - letter[i]).abs() < 0.1);
-            is_whole.then(|| (pixels.as_slice(), marker.place(&other)))
-        })
+            let [x, y, w, h] = marker.place(&other);
+            // A part of the window can be past the edge of the display.
+            let is_inside =
+                x >= 0.0 && y >= 0.0 && x + w <= self.width as f32 && y + h <= height as f32;
+            (is_whole && is_inside).then_some((at, [x, y, w, h]))
+        });
+        let distance = |(at, _): &(usize, Letter)| {
+            let first = self.shots[*at].first;
+            first.max(captured) - first.min(captured)
+        };
+        let Some((at, there)) = places.min_by_key(distance) else {
+            return outline(here, here, self.width);
+        };
+        let picture = || self.shots[at].picture.unpack();
+        let pixels = self.near.entry(at).or_insert_with(picture);
+        outline((pixels, there), here, self.width)
     }
 }
 
@@ -178,15 +220,20 @@ fn same_pixels(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).filter(|(a, b)| a[..3] == b[..3]).count()
 }
 
-/// How many steps in brightness a letter has on the screen, how many of them the output still shows,
-/// and how many of those in the same colours. Comparing steps also catches text behind a see-through
-/// cover, and no solid cover of any colour can pass for text. Each picture comes with the place of
-/// the letter.
-fn outline(
-    screen: (&[u8], Letter),
-    output: (&[u8], Letter),
-    width: usize,
-) -> (usize, usize, usize) {
+/// What is left of a letter in the output. Comparing steps in brightness also catches text behind a
+/// see-through cover, and no solid cover of any colour can pass for text.
+#[derive(Clone, Copy, Default)]
+struct Outline {
+    /// How many steps it has on the screen.
+    steps: usize,
+    /// How many of them the output still shows, in nearly the same colours, and in the same.
+    kept: usize,
+    alike: usize,
+    same: usize,
+}
+
+/// Compares two pictures of a letter. Each comes with its place.
+fn outline(screen: (&[u8], Letter), output: (&[u8], Letter), width: usize) -> Outline {
     let height = output.0.len() / 4 / width;
     // A negative start becomes 0 in the conversion.
     let start = |[x, y, ..]: Letter| (x.round() as usize, y.round() as usize);
@@ -201,9 +248,7 @@ fn outline(
         let (here, next) = (brightness(pixels, here), brightness(pixels, next));
         (next - here, here)
     };
-    let mut steps = 0;
-    let mut kept = 0;
-    let mut same = 0;
+    let mut found = Outline::default();
     for y in y0..y1 {
         for x in x0..x1 {
             for across in [true, false] {
@@ -216,15 +261,17 @@ fn outline(
                 }
                 let (expected, on_screen) = step(screen, before, across);
                 if expected.abs() >= OUTLINE {
-                    steps += 1;
+                    found.steps += 1;
                     let (shown, in_output) = step(output, (x, y), across);
-                    kept += usize::from(shown * expected.signum() * 4 >= expected.abs());
-                    same += usize::from((shown, in_output) == (expected, on_screen));
+                    found.kept += usize::from(shown * expected.signum() * 4 >= expected.abs());
+                    let off = (shown - expected).abs().max((in_output - on_screen).abs());
+                    found.alike += usize::from(off <= ALIKE);
+                    found.same += usize::from(off == 0);
                 }
             }
         }
     }
-    (steps, kept, same)
+    found
 }
 
 fn brightness(pixels: &[u8], index: usize) -> i32 {
@@ -443,6 +490,22 @@ mod tests {
     }
 
     #[test]
+    fn a_see_through_cover_with_gaps_hides_nothing() {
+        let mut output = Picture::page(1, 100);
+        for pixel in &mut output.0[30 * WIDTH..50 * WIDTH] {
+            *pixel = pixel.map(|v| v / 2);
+        }
+        // Two of the twelve rows of each letter are gone.
+        assert_eq!(readable(output.covered(108..128, 40..42, PAPER)), 2);
+        // One that hardly changes the colours, over a third of each letter.
+        let mut output = Picture::page(1, 100).covered(108..128, 38..50, PAPER);
+        for pixel in &mut output.0[30 * WIDTH..38 * WIDTH] {
+            *pixel = pixel.map(|v| v - v / 30);
+        }
+        assert_eq!(readable(output), 2);
+    }
+
+    #[test]
     fn other_text_in_its_place_is_not_the_secret() {
         // Wider bars in another ink that start where those of the letters do.
         let mut output = Picture::page(1, 100);
@@ -450,6 +513,12 @@ mod tests {
             output.fill(bar..bar + 4, 34..46, [60, 50, 40, 0]);
         }
         assert_eq!(readable(output), 0);
+        // The first of the two letters again, in a slightly different ink.
+        let other = Picture::page(1, 100).covered(118..128, 30..50, PAPER);
+        assert_eq!(
+            readable(other.covered(112..114, 34..46, [60, 50, 40, 0])),
+            0
+        );
     }
 
     #[test]
@@ -458,6 +527,24 @@ mod tests {
         assert_eq!(readable(late), 2);
         let marker_covered_too = Picture::page(2, 140).covered(0..128, 0..HEIGHT, INK);
         assert_eq!(readable(marker_covered_too), 2);
+    }
+
+    #[test]
+    fn a_letter_past_the_edge_of_the_display_is_no_reference() {
+        let start = Instant::now();
+        let shots = [Shot {
+            first: start,
+            last: start,
+            picture: Packed::new(Picture::page(2, 140).0.as_flattened()),
+        }];
+        let below = vec![vec![
+            Some([140.0, 130.0, 8.0, 12.0]),
+            Some([148.0, 130.0, 8.0, 12.0]),
+        ]];
+        let layouts = [((1, 2), below), ((1, 3), letters(180.0))].into();
+        let output = Picture::page(3, 180);
+        let look = Judge::new(&shots, &layouts, WIDTH).look(start, output.0.as_flattened());
+        assert_eq!(look.map(|look| look.readable), Some(2));
     }
 
     #[test]
