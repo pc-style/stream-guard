@@ -21,7 +21,7 @@ use super::{
     piece::{Piece, SPECK},
     turns::Turns,
 };
-use crate::scrolled::{Places, has_scrolled_under};
+use crate::scrolled::{self, NEXT, Places, can_have_scrolled_under, has_scrolled_under, next_to};
 
 /// At how many points to ask about what was painted, and for how long at most. What shows for a
 /// moment is missed when readings take long. The next reading asks at others.
@@ -156,7 +156,8 @@ pub(super) struct Checks {
 struct Found {
     /// When a reading last came across it.
     seen: Instant,
-    /// Where all texts in the window were when the page last said where this one is.
+    /// Where all texts in the window were in the last reading that has this one where the page
+    /// confirmed all of it.
     places: Rc<Places<Element>>,
 }
 
@@ -176,12 +177,24 @@ struct InFront {
     shown: Element,
     point: Point,
     is_last: bool,
-    /// Whether the text shows at its other end.
-    is_there: bool,
+    /// A point where the text does show, at its other end.
+    there: Option<Point>,
+}
+
+/// What the page confirmed about the place of something.
+#[derive(Clone, Copy)]
+enum Seen {
+    /// A text shows there at both ends.
+    Whole,
+    /// Something is in front of a text. All of it is in this area.
+    Within(Rect),
+    /// A link or button shows there.
+    Control,
 }
 
 struct Confirmed {
     place: Rect,
+    seen: Seen,
     /// The windows in front, when they hide a part of it.
     front: Vec<Rect>,
     /// Where something is painted when it moves. What moves away from behind a window only shows at
@@ -277,12 +290,19 @@ impl Checks {
         })
     }
 
-    fn remember(&mut self, page: &Page, element: &Element, place: Rect, front: Front) {
+    fn remember(
+        &mut self,
+        page: &Page,
+        element: &Element,
+        (place, seen): (Rect, Seen),
+        front: Front,
+    ) {
         let is_behind = self.behind.contains_key(element);
         // The picture of a letter can reach over its edge.
         const REACH: f64 = 2.0;
         let mut known = Confirmed {
             place,
+            seen,
             front: Vec::new(),
             watched: vec![place.inflated(REACH)],
         };
@@ -319,11 +339,14 @@ impl Checks {
             return Check::There;
         }
         if self.is_confirmed(&piece.element, &piece.frame, front) {
+            if matches!(self.confirmed[&piece.element].seen, Seen::Whole) {
+                self.note_found(piece, front);
+            }
             return Check::There;
         }
         let is_text = piece.is_text && !places.is_empty();
         let corner = (piece.frame.x, piece.frame.y);
-        let (mut is_there, mut is_whole) = (false, true);
+        let (mut there, mut is_whole) = (None, true);
         for side in 0..if is_text { 2 } else { 4 } {
             let mut tries = 0;
             loop {
@@ -354,7 +377,7 @@ impl Checks {
                 let mut other = None;
                 match self.shown_at(page, &piece.element, point, limits) {
                     Ok(Some(Shown::Itself)) => {
-                        is_there = true;
+                        there = Some(point);
                         break;
                     }
                     Ok(Some(Shown::Other(shown))) => other = Some(shown),
@@ -373,7 +396,7 @@ impl Checks {
                         }
                         if check == Check::There && is_whole {
                             self.note_found(piece, front);
-                            self.remember(page, &piece.element, piece.frame, front);
+                            self.remember(page, &piece.element, (piece.frame, Seen::Whole), front);
                         }
                         return check;
                     }
@@ -388,33 +411,46 @@ impl Checks {
                             shown,
                             point,
                             is_last: side == 1,
-                            is_there,
+                            there,
                         };
-                        let check = self.behind(page, piece, other, front, limits);
-                        if check != Check::Lost {
-                            self.remember(page, &piece.element, piece.frame, front);
-                        }
-                        return check;
+                        let Some(area) = self.behind(page, piece, other, front, limits) else {
+                            return Check::Lost;
+                        };
+                        let seen = Seen::Within(area);
+                        self.remember(page, &piece.element, (piece.frame, seen), front);
+                        return Check::There;
                     }
                     Now::Same | Now::Unknown => return Check::Lost,
                 }
             }
         }
-        if is_there && is_whole {
+        if there.is_some() && is_whole {
             self.note_found(piece, front);
-            self.remember(page, &piece.element, piece.frame, front);
+            self.remember(page, &piece.element, (piece.frame, Seen::Whole), front);
         }
         // Behind such a window the page can't say anything about it, so Chromium has to be right.
         let is_behind = || front.floating.iter().any(|w| w.holds(&piece.frame));
-        if is_there || is_behind() {
+        if there.is_some() || is_behind() {
             Check::There
         } else {
             Check::Lost
         }
     }
 
+    /// Where all of a confirmed text is, when that isn't exactly where Chromium says.
+    pub(super) fn can_be_in(&self, element: &Element) -> Option<Rect> {
+        match self.confirmed.get(element)?.seen {
+            Seen::Within(area) => Some(area),
+            Seen::Whole | Seen::Control => None,
+        }
+    }
+
     fn note_found(&mut self, piece: &Piece, front: Front) {
         self.behind.remove(&piece.element);
+        // While the page moves, this reading has every text where it was at another moment.
+        if !piece.trail.is_empty() {
+            return;
+        }
         if let Some(places) = self.places.get(&front.window) {
             let found = Found {
                 seen: Instant::now(),
@@ -426,7 +462,7 @@ impl Checks {
 
     /// Checks a text when something else shows at one of its ends. The page can have scrolled it
     /// under another part of itself, such as a bar at the top. Then the text shows nowhere else in the
-    /// page.
+    /// page. Returns the area that it is in, or `None` when it can be anywhere.
     fn behind(
         &mut self,
         page: &Page,
@@ -434,15 +470,20 @@ impl Checks {
         other: InFront,
         front: Front,
         limits: Limits,
-    ) -> Check {
+    ) -> Option<Rect> {
         let before = self.behind.remove(&piece.element);
-        let Ok(around) = around(&piece.element, limits) else {
-            return Check::Lost;
+        let around = around(&piece.element, limits).ok()?;
+        // What shows there says nothing about a text that has moved since it was read.
+        let is_still = piece.trail.is_empty();
+        let bar = match bar(page, &around, other.shown, limits) {
+            Ok(Some(bar)) => bar,
+            Ok(None) if is_still => {
+                self.found.remove(&piece.element);
+                return None;
+            }
+            _ => return None,
         };
-        let Ok(Some(bar)) = bar(page, &around, other.shown, limits) else {
-            return Check::Lost;
-        };
-        let mut shows = other.is_there;
+        let mut there = other.there;
         let last = before.as_ref().filter(|before| before.place == piece.frame);
         let mut last = last.and_then(|before| before.last);
         // The first letter was asked about before the last one.
@@ -455,30 +496,42 @@ impl Checks {
             });
             let shown = end.map(|end| self.shown_at(page, &piece.element, end, limits));
             match shown {
-                Some(Ok(Some(Shown::Itself))) => shows = true,
+                Some(Ok(Some(Shown::Itself))) => there = end,
                 Some(Ok(Some(Shown::Other(shown)))) => {
                     match self::bar(page, &around, shown, limits) {
                         Ok(Some(bar)) => last = Some(bar),
-                        _ => return Check::Lost,
+                        _ => return None,
                     }
                 }
-                Some(_) => return Check::Lost,
+                Some(_) => return None,
                 None => {}
             }
         }
-        let found = self.found.get(&piece.element);
-        let Some((found, now)) = found.zip(self.places.get(&front.window)) else {
-            return Check::Lost;
+        let found = self.found.get(&piece.element)?;
+        let now = self.places.get(&front.window)?;
+        let bars = || iter::once(bar).chain(last);
+        let mut inside = bars().map(|bar| bar.moved(-page.frame.x, -page.frame.y));
+        let (text, then) = (&piece.element, &found.places);
+        if !inside
+            .clone()
+            .all(|bar| has_scrolled_under(text, &bar, then, now))
+        {
+            if is_still && !inside.all(|bar| can_have_scrolled_under(text, &bar, then, now)) {
+                self.found.remove(&piece.element);
+            }
+            return None;
+        }
+        let bar = bars().fold(bar, |all, bar| all.hull(&bar));
+        let area = match there {
+            Some(point) => scrolled::around(point, &piece.whole?).intersection(&page.frame)?,
+            None => bar,
         };
-        let is_over = |bar: Rect| {
-            let bar = bar.moved(-page.frame.x, -page.frame.y);
-            has_scrolled_under(&piece.element, &bar, &found.places, now)
-        };
-        if !iter::once(bar).chain(last).all(is_over) {
-            return Check::Lost;
+        let (then, now) = (then.clone(), now.clone());
+        if !self.shows_next_to(page, (text, &bar), (&then, &now), front, limits) {
+            return None;
         }
         let mut is_searched = true;
-        if !shows {
+        if there.is_none() {
             let before = before.map(|before| before.left);
             let mut left = self.to_search(page, piece, before, front, limits);
             ask(page, &mut left, SEARCH.1, limits);
@@ -493,14 +546,33 @@ impl Checks {
             // The page answers one question after the other, so then it has answered all of those.
             let answer = self.answer_at(page, &piece.element, other.point, limits);
             if !matches!(answer, Ok(Some(_))) {
-                return Check::Lost;
+                return None;
             }
         }
         // By now Chromium knows where the text is, if the page found it.
-        match notices(page, other.point, 0, limits, || piece.follow(limits)) {
-            Now::Same if is_searched => Check::There,
-            _ => Check::Lost,
-        }
+        let now = notices(page, other.point, 0, limits, || piece.follow(limits));
+        (now == Now::Same && is_searched).then_some(area)
+    }
+
+    /// Whether the page confirms a text that scrolled along with one that is behind `bar`.
+    fn shows_next_to(
+        &mut self,
+        page: &Page,
+        (text, bar): (&Element, &Rect),
+        (then, now): (&Places<Element>, &Places<Element>),
+        front: Front,
+        limits: Limits,
+    ) -> bool {
+        let (x, y) = (page.frame.x, page.frame.y);
+        let (bar, view) = (bar.moved(-x, -y), page.frame.moved(-x, -y));
+        let next = next_to(text, &bar, &view, then, now).into_iter();
+        next.take(NEXT).any(|(next, letter)| {
+            let point = part_of(&letter.moved(x, y), 0.5);
+            let shown = front
+                .lets_ask(page, point, limits)
+                .then(|| self.shown_at(page, next, point, limits));
+            matches!(shown, Some(Ok(Some(Shown::Itself | Shown::Control(_)))))
+        })
     }
 
     /// The points to ask about to find a text wherever it shows. `before` holds those that are left
@@ -590,7 +662,7 @@ impl Checks {
         if !is_there {
             return Ok(Check::Lost);
         }
-        self.remember(page, control, frame, front);
+        self.remember(page, control, (frame, Seen::Control), front);
         Ok(Check::There)
     }
 

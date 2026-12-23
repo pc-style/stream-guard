@@ -35,7 +35,7 @@ use super::{
 };
 use crate::{
     painted::Painted,
-    scrolled::{Places, has_scrolled_under},
+    scrolled::{self, NEXT, Places, can_have_scrolled_under, has_scrolled_under, next_to},
 };
 
 /// How many points to ask at when something was painted, and how far apart they may be. Each takes
@@ -122,6 +122,8 @@ pub(super) struct Pages {
     lost: bool,
     /// Whether the whole window is covered in this reading because of that.
     is_covered: bool,
+    /// Where in this reading the texts can be that are behind another part of the page.
+    pub(super) vague: Vec<Rect>,
     /// The parts of the window that the pages have to be asked about.
     painted: Painted,
     /// Counts the rounds of points, so that each uses others.
@@ -135,6 +137,15 @@ struct Mark {
     frame: Rect,
 }
 
+/// What can be over a text where Chromium says it is.
+enum Over {
+    /// A part of the page that it was scrolled under. When the text isn't anywhere else either, it
+    /// is somewhere in this area.
+    Bar(Rect),
+    /// Nothing that it can have scrolled under. So the page has moved it, or lets the mouse through.
+    Nothing,
+}
+
 struct Known {
     /// Everything it is in, up to the innermost page. `None` for Chromium's own buttons and
     /// fields.
@@ -143,7 +154,9 @@ struct Known {
     looks: HashMap<Span, Look>,
     /// How many times in a row it wasn't where Chromium said, and when that was last.
     misses: (u32, Option<Instant>),
-    /// Where all texts in the window were when the page last said where this one is.
+    /// Whether the page itself has said where all of it is.
+    is_confirmed: bool,
+    /// Where all texts in the window were in the last reading that has it in such a place.
     found: Option<Rc<Places<Element>>>,
     /// Whether it is behind another part of the page, such as a bar at the top.
     is_behind: bool,
@@ -212,6 +225,7 @@ impl Pages {
     /// Forgets what was only true during the last reading.
     pub fn start_reading(&mut self) {
         self.is_covered = false;
+        self.vague.clear();
         self.confirming = Duration::ZERO;
         self.located.clear();
         self.secrets = [mem::take(&mut self.secrets[1]), HashSet::new()];
@@ -334,6 +348,7 @@ impl Pages {
             inside: inside.clone(),
             looks: HashMap::new(),
             misses: (0, None),
+            is_confirmed: false,
             found: None,
             is_behind: false,
             used: now,
@@ -395,6 +410,9 @@ impl Pages {
             return Some(places.clone());
         }
         let mut still = self.unmoved(desktop, window, piece, done.1);
+        if still.is_some() {
+            self.note_found(&piece.element);
+        }
         if still.is_none() && self.can_wait(&piece.element, done.1) {
             let range = range.clone();
             let places = Part { piece, range }.places(bus, &window.frame).await;
@@ -551,7 +569,7 @@ impl Pages {
             };
             let mut is_shown = false;
             if now == places {
-                is_shown = self.shows_any(bus, &inside, &part, &places).await;
+                is_shown = self.shows_any(bus, window, &inside, &part, &places).await;
                 let Some(after) = part.places(bus, &window.frame).await else {
                     return Some(last_place().await);
                 };
@@ -577,12 +595,20 @@ impl Pages {
         if let Some(path) = path {
             return Some(rows(&path));
         }
-        let mut is_behind = self.is_behind(bus, window, &inside, &part).await;
-        // The page can have scrolled on meanwhile.
-        is_behind &= part.places(bus, &window.frame).await.as_ref() == Some(&places);
+        let over = self.over(bus, window, &inside, &part).await;
+        let is_still = is_where_read(bus, window, piece).await;
+        let area = match over.filter(|_| is_still) {
+            Some(Over::Bar(area)) => Some(area),
+            Some(Over::Nothing) => {
+                self.forget_found(&piece.element);
+                None
+            }
+            None => None,
+        };
         if let Some(text) = self.texts.get_mut(&piece.element) {
-            text.is_behind = is_behind && (text.is_behind || text.misses.0 >= TRIES);
+            text.is_behind = area.is_some() && (text.is_behind || text.misses.0 >= TRIES);
             if text.is_behind {
+                self.vague.extend(area);
                 return Some(places);
             }
             text.misses = (text.misses.0 + 1, Some(Instant::now()));
@@ -592,60 +618,84 @@ impl Pages {
         Some(rows(&window.frame))
     }
 
-    /// Whether the page has scrolled a text under another part of itself. When the text isn't
-    /// anywhere else either, it is where Chromium says.
-    async fn is_behind(
+    /// What is over a text that doesn't show, if that is certain.
+    async fn over(
         &mut self,
         bus: &Bus,
         window: &Shown,
         inside: &[Element],
         part: &Part<'_>,
-    ) -> bool {
-        let text = self.texts.get(&part.piece.element);
-        let Some(then) = text.and_then(|text| text.found.clone()) else {
-            return false;
-        };
-        let (Some(document), Some(page)) = (inside.last(), self.page()) else {
-            return false;
-        };
-        let Some(ends) = part.ends(bus, inside).await else {
-            return false;
-        };
-        for point in ends {
-            let element = &part.piece.element;
-            let Some(mut front) = self.shown_at(bus, document, element, point).await else {
-                return false;
-            };
+    ) -> Option<Over> {
+        let element = &part.piece.element;
+        let then = self.texts.get(element)?.found.clone()?;
+        let (document, page) = (inside.last()?, self.page()?);
+        let mut bars: Option<Rect> = None;
+        let mut shown = None;
+        for point in part.ends(bus, inside).await? {
+            let mut front = self.shown_at(bus, document, element, point).await?;
             if front == *element || is_inside(bus, front.clone(), element).await {
+                shown = Some(point);
                 continue;
-            }
-            if inside.contains(&front) {
-                return false;
             }
             // Up to what the two have in common.
             let mut bar: Option<Rect> = None;
             while !inside.contains(&front) {
                 let frame = app::extents(bus, &front, false).await;
                 let above = parent(bus, &front).await;
-                let (Ok(frame), Ok(Some(above))) = (frame, above) else {
-                    return false;
-                };
+                let (frame, above) = (frame.ok()?, above.ok()??);
                 let all = bar.map_or(frame, |bar| bar.hull(&frame));
                 // Behind something as large as the page, no search would find the text.
                 if above == *element || all.w * all.h > page.w * page.h / 2.0 {
-                    return false;
+                    return Some(Over::Nothing);
                 }
                 bar = Some(all);
                 front = above;
             }
-            let bar = bar.unwrap_or_default();
-            let bar = part.piece.placement.place(&bar);
-            let bar = bar.moved(-window.frame.x, -window.frame.y);
-            if !has_scrolled_under(element, &bar, &then, &self.places) {
-                return false;
+            let bar = part.piece.placement.place(&bar.unwrap_or_default());
+            let in_window = bar.moved(-window.frame.x, -window.frame.y);
+            if !has_scrolled_under(element, &in_window, &then, &self.places) {
+                let can = can_have_scrolled_under(element, &in_window, &then, &self.places);
+                return (!can).then_some(Over::Nothing);
+            }
+            bars = Some(bars.map_or(bar, |bars| bars.hull(&bar)));
+        }
+        let (bar, places) = (bars?, self.places.clone());
+        let area = match shown {
+            Some((x, y)) => {
+                let size = app::extents(bus, element, false).await.ok()?;
+                let area = scrolled::around((x.into(), y.into()), &size);
+                part.piece
+                    .placement
+                    .place(&area)
+                    .intersection(&window.frame)?
+            }
+            None => bar,
+        };
+        let in_window = |area: &Rect| area.moved(-window.frame.x, -window.frame.y);
+        let view = in_window(&part.piece.placement.place(&page));
+        let next = next_to(element, &in_window(&bar), &view, &then, &places);
+        for (next, letter) in next.into_iter().take(NEXT) {
+            let letter = letter.moved(window.frame.x, window.frame.y);
+            let letter = part.piece.placement.undone(&letter);
+            if self.shows(bus, document, next, middle(&letter)).await {
+                return Some(Over::Bar(area));
             }
         }
-        true
+        None
+    }
+
+    /// Notes where all texts are when this reading has one where the page confirmed it.
+    fn note_found(&mut self, element: &Element) {
+        let text = self.texts.get_mut(element);
+        if let Some(text) = text.filter(|text| text.is_confirmed) {
+            text.found = Some(self.places.clone());
+        }
+    }
+
+    fn forget_found(&mut self, element: &Element) {
+        if let Some(text) = self.texts.get_mut(element) {
+            (text.is_confirmed, text.found) = (false, None);
+        }
     }
 
     /// Whether an element can't be confirmed however often one asks, as when the page lets the mouse
@@ -662,6 +712,7 @@ impl Pages {
     async fn shows_any(
         &mut self,
         bus: &Bus,
+        window: &Shown,
         inside: &[Element],
         part: &Part<'_>,
         places: &[Rect],
@@ -675,9 +726,13 @@ impl Pages {
                     return false;
                 }
             }
-            if let Some(text) = self.texts.get_mut(&part.piece.element) {
+            let piece = part.piece;
+            if let Some(text) = self.texts.get_mut(&piece.element) {
                 text.misses = (0, None);
-                (text.found, text.is_behind) = (Some(self.places.clone()), false);
+                (text.is_confirmed, text.is_behind) = (true, false);
+            }
+            if is_where_read(bus, window, piece).await {
+                self.note_found(&piece.element);
             }
             return true;
         }
@@ -685,7 +740,7 @@ impl Pages {
         for point in part.points(bus, places, inside).await {
             if self.shows(bus, document, &part.piece.element, point).await {
                 if let Some(text) = self.texts.get_mut(&part.piece.element) {
-                    text.misses = (0, None);
+                    (text.misses, text.is_confirmed) = ((0, None), false);
                 }
                 return true;
             }
@@ -1101,10 +1156,7 @@ impl Part<'_> {
         let first = locator.first_letter(bus, self.piece, 0);
         let last = locator.last_letter(bus, self.piece);
         let (first, last, frames) = join3(first, last, join_all(frames)).await;
-        let ends = [first?, last?].map(|letter| {
-            let (x, y) = (letter.x + letter.w / 2.0, letter.y + letter.h / 2.0);
-            (x as i32, y as i32)
-        });
+        let ends = [first?, last?].map(|letter| middle(&letter));
         let shows = |point: &Point| {
             let mut frames = frames.iter().flatten().filter(|frame| frame.is_usable());
             frames.all(|frame| contains(frame, *point))
@@ -1168,6 +1220,11 @@ impl Part<'_> {
     }
 }
 
+fn middle(letter: &Rect) -> Point {
+    let (x, y) = (letter.x + letter.w / 2.0, letter.y + letter.h / 2.0);
+    (x as i32, y as i32)
+}
+
 /// Where a place begins inside of another one.
 fn corner(place: &Rect, outer: &Rect) -> (f64, f64) {
     (place.x - outer.x, place.y - outer.y)
@@ -1220,6 +1277,14 @@ async fn at(bus: &Bus, document: &Element, (x, y): Point) -> Option<Element> {
 async fn parent(bus: &Bus, element: &Element) -> Result<Option<Element>, Failure> {
     let above = bus.property(element, ACCESSIBLE, "Parent").await?;
     Ok(Element::new(above))
+}
+
+/// Whether a text is still where this reading has it. If not, the page moves, and the reading has
+/// every text where it was at another moment.
+async fn is_where_read(bus: &Bus, window: &Shown, piece: &Piece) -> bool {
+    let now = app::extents(bus, &piece.element, false).await;
+    let now = now.map(|now| piece.placement.place(&now).intersection(&window.frame));
+    now == Ok(Some(piece.frame))
 }
 
 /// Whether an element is a part of another one, such as the text in a field.

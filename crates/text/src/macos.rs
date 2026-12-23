@@ -19,7 +19,7 @@ use objc2_core_graphics::{kCGDockWindowLevel, kCGStatusWindowLevel};
 use objc2_foundation::{NSURL, ns_string};
 use pii_guard_core::{
     Content, Moved, ReadError, ReadRequest, Reading, Rect, Run, RunId, TextReader, Unreadable,
-    WindowReading,
+    Vague, WindowReading,
 };
 
 #[path = "macos/app.rs"]
@@ -153,6 +153,7 @@ struct Shown {
     /// Whether something in it isn't where its app says. Then nothing else in it is believed.
     lost: bool,
     moved: Vec<Moved>,
+    vague: Vec<Vague>,
 }
 
 struct Watched {
@@ -238,6 +239,7 @@ impl TextReader for Reader {
                 floating_own: window.floating_own,
                 lost: false,
                 moved: Vec::new(),
+                vague: Vec::new(),
             });
         }
         Ok(Reading {
@@ -297,8 +299,12 @@ impl TextReader for Reader {
                 }
                 return Some(vec![window.frame]);
             }
+            let id = window.id.into();
+            let area = self.checks.can_be_in(&piece.element);
+            window
+                .vague
+                .extend(area.map(|area| Vague { window: id, area }));
             if let Some(from) = from {
-                let id = window.id.into();
                 let moved = now.trail.iter().map(|&(to, in_view)| Moved {
                     window: id,
                     from,
@@ -323,6 +329,11 @@ impl TextReader for Reader {
     fn moved(&self) -> Vec<Moved> {
         let windows = self.shown.iter();
         windows.flat_map(|window| &window.moved).copied().collect()
+    }
+
+    fn vague(&self) -> Vec<Vague> {
+        let windows = self.shown.iter();
+        windows.flat_map(|window| &window.vague).copied().collect()
     }
 }
 

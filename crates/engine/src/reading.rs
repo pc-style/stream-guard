@@ -118,6 +118,7 @@ fn read_until_failure(
             reader.locate(run, range)
         });
         set.moved = reader.moved();
+        set.vague = reader.vague();
         // The secrets were located after the reading finished, so they may have moved by then.
         set.finished += locating.elapsed();
         set.asked = began;

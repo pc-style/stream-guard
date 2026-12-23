@@ -44,7 +44,7 @@ The rule about replaced covers needs something to be covered before and after. A
 
 Some covers are where a reading right before or after the frame located a secret. The others are for where one may have been: a path, a column, a whole window. While a page scrolls fast, those would hide most of it. So the engine shows something else there, but only what viewers may see anyway:
 
-1. It compares the frame with two pictures, in cells of 64 by 16 pixels, to find out how far the page has scrolled. One is what viewers saw last. The other is a frame captured up to a second and a half later that is still waiting. It counts once a reading started at least 520 ms after it and no later reading can find that the page had turned round by then.
+1. It compares the frame with two pictures, in cells of 64 by 16 pixels, to find out how far the page has scrolled. One is what viewers saw last. The other is a frame captured up to a second and a half later that is still waiting. It counts once a reading started at least 520 ms after it, another one started later than that, and none after those can find that the page had turned round by then.
 2. Where a cell looks the same as a place in one of them, it copies the pixels from there. What is covered in that picture stays covered.
 3. When more than a fifth of a window would still be covered, all of the window keeps its last picture, for up to three seconds. A window that can't be read doesn't.
 
@@ -123,11 +123,14 @@ Some of those windows don't say that they hide everything behind them, because o
 
 A bar that stays at the top of a page is in front of text that scrolls under it. The page then shows the bar where Chrome says the text is, which looks as if the text had moved. The readers believe Chrome when all of this is true:
 
-- The page confirmed the place of the text before, and has scrolled since. More of it moved the same way than fits behind the bar, and something in the bar stayed where it was.
+- An earlier reading has the text where the page confirmed it, and the page has scrolled since. More of it moved the same way than fits behind the bar, and something in the bar stayed where it was. A reading taken while the page moved doesn't count, because it has every text where it was at another moment.
+- One of the three closest texts that scrolled along shows where Chrome says. While a row of a list is dragged, some pages let the mouse through all rows and move them with a `transform`.
 - The bar is smaller than half of the page.
 - The text shows nowhere else. The macOS reader asks at points all over the page, over several readings if that takes long. They are closer together than the text is wide and half of its line is high, but at least 12 points apart across and 4 down. So it can miss a very small part of a text. The Linux reader looks for the text in four readings in a row, at fewer points.
 
-Then the text is covered where Chrome says it is, because viewers may see it through the bar. Until then the whole window counts as doubtful. Nothing tells the reader when a text behind a bar begins to let the mouse through. So it can be missed when the page then moves it out from there with a `transform`.
+Then the whole bar is covered, because the text may have moved behind it, and viewers may see it through the bar. When the text shows at one end next to the bar, it can only have moved by less than its size. Then the cover reaches that far from the point where it shows, and not over the whole bar. Until then the whole window counts as doubtful. When the page doesn't show the text although nothing can have scrolled in front of it, what was confirmed before no longer counts. So a row that is dragged along while the page scrolls isn't taken for one behind the bar.
+
+Nothing tells the reader when a single text behind a bar begins to let the mouse through. So it can be missed when the page then moves it out from there with a `transform`, and the texts next to it still show where Chrome says. Covering the window for that would hide every page that has a secret behind its bar, for as long as it is there.
 
 On Linux, a text can be gone before it was located. Then the place where it was read has to do. Covering the window each time would hide it whenever a list of suggestions changes. So a text can be missed when a page moves it and removes it right after.
 

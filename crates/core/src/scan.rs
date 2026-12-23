@@ -133,6 +133,7 @@ impl Scanner {
             out_of_view,
             edited,
             moved: Vec::new(),
+            vague: Vec::new(),
         }
     }
 

@@ -83,6 +83,8 @@ struct Entry {
     windows: Vec<SeenWindow>,
     covers: Vec<Cover>,
     out_of_view: Vec<Cover>,
+    /// Where the secrets of some of the covers can be as well.
+    vague: Vec<Cover>,
     moved: Vec<Moved>,
     /// How far each cover moved since the reading before. Zero when that is only a guess.
     shifts: Vec<Shift>,
@@ -105,7 +107,20 @@ impl Timeline {
     /// Adds a reading. Readings arrive in the order they started.
     pub fn push(&mut self, set: CoverSet) {
         let covers = without_repeats(set.covers);
+        let vague = set.vague.iter().filter_map(|vague| {
+            let is_there = |c: &&Cover| {
+                c.window == vague.window
+                    && !is_window(c)
+                    && c.rect.intersection(&vague.area).is_some()
+            };
+            let secret = covers.iter().find(is_there)?;
+            Some(Cover {
+                rect: vague.area,
+                ..secret.clone()
+            })
+        });
         let mut entry = Entry {
+            vague: vague.collect(),
             started: set.started,
             asked: set.asked,
             finished: set.finished,
@@ -172,6 +187,9 @@ impl Timeline {
             let whole = |cover| self.whole_window(cover, &reading.windows, before..=after);
             covers.extend(reading.unsure.iter().flat_map(whole));
         }
+        // A secret can move in there without any reading knowing.
+        let vague = self.readings.range(before..=last).flat_map(|r| &r.vague);
+        covers.extend(vague.cloned());
         for (i, reading) in self.readings.iter().enumerate().skip(before + 1) {
             if i <= after {
                 covers.extend_from_slice(&reading.paths);
@@ -210,15 +228,20 @@ impl Timeline {
     /// places in it, and no later one can still find that a window had turned round by then.
     pub fn is_settled(&self, captured: Instant) -> bool {
         let is_late = |r: &&Entry| r.started >= captured + PLACES_BEHIND;
-        let Some(settled) = self.readings.iter().find(is_late) else {
+        let (Some(settled), Some(last)) =
+            (self.readings.iter().find(is_late), self.readings.back())
+        else {
             return false;
         };
+        // The next reading can begin at the same time as the last one, when both use the same older
+        // answer of an app.
         let mut tracks = self.tracks.values();
-        tracks.all(|track| {
-            track
-                .may_have_turned()
-                .is_none_or(|since| settled.started < since)
-        })
+        last.started > settled.started
+            && tracks.all(|track| {
+                track
+                    .may_have_turned()
+                    .is_none_or(|since| settled.started < since)
+            })
     }
 
     /// The windows that were open at `captured`, front to back, from the reading closest to it.
@@ -1045,8 +1068,10 @@ fn without_repeats(mut covers: Vec<Cover>) -> Vec<Cover> {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use super::*;
-    use crate::{Kind, Unreadable};
+    use crate::{Kind, Unreadable, Vague};
 
     fn ms(ms: u64) -> Duration {
         Duration::from_millis(ms)
@@ -1073,6 +1098,7 @@ mod tests {
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
                 moved: Vec::new(),
+                vague: Vec::new(),
             });
         }
         timeline
@@ -1188,6 +1214,7 @@ mod tests {
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
                 moved: Vec::new(),
+                vague: Vec::new(),
             });
         }
         timeline
@@ -1438,6 +1465,7 @@ mod tests {
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
                 moved: Vec::new(),
+                vague: Vec::new(),
             });
         }
         timeline
@@ -1633,6 +1661,44 @@ mod tests {
         ));
     }
 
+    /// Without a reading that knows where behind the bar the secret is.
+    #[test]
+    fn a_secret_behind_a_bar_can_be_anywhere_there() {
+        let bar = Rect::new(0.0, 0.0, 800.0, 90.0);
+        let (above, below) = (secret(1, 50.0, 40.0), secret(1, 50.0, 300.0));
+        let zero = Instant::now();
+        let mut timeline = Timeline::new();
+        let mut read = |at: u64, covers: &[Cover], window: u64| {
+            timeline.push(CoverSet {
+                started: zero + ms(at),
+                asked: zero + ms(at),
+                finished: zero + ms(at + 10),
+                windows: vec![seen(1, HERE)],
+                covers: covers.to_vec(),
+                out_of_view: Vec::new(),
+                edited: Vec::new(),
+                moved: Vec::new(),
+                vague: vec![Vague { window, area: bar }],
+            });
+        };
+        // Something else is behind the bar at first, and the bar of another window at the end.
+        read(0, slice::from_ref(&below), 1);
+        read(1000, slice::from_ref(&below), 1);
+        read(2000, slice::from_ref(&above), 1);
+        read(3000, slice::from_ref(&above), 1);
+        read(4000, slice::from_ref(&below), 1);
+        read(5000, slice::from_ref(&below), 1);
+        read(6000, slice::from_ref(&above), 2);
+        read(7000, slice::from_ref(&above), 2);
+        let is_covered = |at| hides(&rects(&timeline, zero + ms(at)), bar);
+        // Also between the readings before and after.
+        let covered = [400, 1500, 2500, 3500, 4500, 5500, 6400].map(is_covered);
+        assert_eq!(covered, [false, true, true, true, false, false, false]);
+        // It says nothing about where the secret is.
+        let located = timeline.located(zero + ms(2500));
+        assert!(located.contains(&above) && located.iter().all(|c| c.rect != bar));
+    }
+
     #[test]
     fn nothing_is_added_to_the_covers_of_a_settled_frame() {
         let room = Rect::new(0.0, 0.0, 800.0, 600.0);
@@ -1646,29 +1712,38 @@ mod tests {
             y += step;
             [secret(1, 50.0, y), secret(2, 90.0, y + 60.0)]
         });
-        for pause in [90u64, 170, 260, 530] {
+        // Every so many readings start together, because they use the same older answer of an app.
+        for (pause, together) in [(90u64, 1), (170, 1), (260, 1), (530, 1), (90, 2), (170, 3)] {
             let zero = Instant::now();
-            let readings: Vec<(u64, u64, &[Cover])> = (0..)
-                .step_by(pause as usize)
-                .zip(&secrets)
-                .map(|(at, secrets)| (at, at + 40, &secrets[..]))
-                .collect();
-            let end = readings.last().unwrap().0;
+            let starts = |i: u64| ms(i / together * together * pause);
+            let end = (steps.len() as u64 - 1) / together * together * pause;
             let mut settled: HashMap<u64, Vec<Rect>> = HashMap::new();
-            for count in 2..=readings.len() {
-                let timeline = timeline_with(zero, &[seen(1, room)], &readings[..count]);
+            let mut timeline = Timeline::new();
+            for (i, secrets) in (0..).zip(&secrets) {
+                timeline.push(CoverSet {
+                    started: zero + starts(i),
+                    asked: zero + ms(i * pause),
+                    finished: zero + ms(i * pause + 40),
+                    windows: vec![seen(1, room)],
+                    covers: secrets.to_vec(),
+                    out_of_view: Vec::new(),
+                    edited: Vec::new(),
+                    moved: Vec::new(),
+                    vague: Vec::new(),
+                });
                 for at in (200..end).step_by(10) {
                     let captured = zero + ms(at);
                     if timeline.is_settled(captured) {
                         let covers = rects(&timeline, captured);
                         let before = settled.entry(at).or_insert_with(|| covers.clone());
-                        assert_eq!(*before, covers, "{at} ms, readings every {pause} ms");
+                        assert_eq!(*before, covers, "{at} ms, {together} every {pause} ms");
                     }
                 }
             }
             // It doesn't take for ever.
             let last = settled.keys().max().unwrap();
-            assert!(last + 520 + 2 * pause >= end, "readings every {pause} ms");
+            let longest = 520 + 2 * pause * together;
+            assert!(last + longest >= end, "{together} every {pause} ms");
         }
     }
 
@@ -1689,6 +1764,7 @@ mod tests {
                     out_of_view: Vec::new(),
                     edited: Vec::new(),
                     moved: Vec::new(),
+                    vague: Vec::new(),
                 });
             }
             Slow(zero, timeline)
@@ -1750,6 +1826,7 @@ mod tests {
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
                 moved: Vec::new(),
+                vague: Vec::new(),
             });
         }
         let at = |time| timeline.windows(zero + ms(time))[0].id;
@@ -1810,6 +1887,7 @@ mod tests {
                     out_of_view: vec![secret(1, 50.0, 100.0)],
                     edited: Vec::new(),
                     moved: Vec::new(),
+                    vague: Vec::new(),
                 });
             }
             rects(&timeline, zero + ms(1200))
@@ -1929,6 +2007,7 @@ mod tests {
                 out_of_view: out_of_view.to_vec(),
                 edited: Vec::new(),
                 moved: Vec::from_iter((started == 1000).then_some(moved)),
+                vague: Vec::new(),
             });
         }
         rects(&timeline, zero + ms(1050))
@@ -2055,6 +2134,7 @@ mod tests {
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
                 moved: Vec::from_iter((started == 1250).then_some(moved)),
+                vague: Vec::new(),
             });
         }
         assert!(hides(&rects(&timeline, zero + ms(1000)), HERE));
@@ -2085,6 +2165,7 @@ mod tests {
                         out_of_view: Vec::new(),
                         edited: edited.to_vec(),
                         moved: Vec::new(),
+                        vague: Vec::new(),
                     });
                 }
                 rects(&timeline, zero + ms(900))

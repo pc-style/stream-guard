@@ -398,6 +398,7 @@ fn a_reading_that_is_only_just_late_enough_does_not_check_a_frame() {
             out_of_view: Vec::new(),
             edited: Vec::new(),
             moved: Vec::new(),
+            vague: Vec::new(),
         });
         rig.read(time, HARMLESS);
     }
@@ -748,6 +749,7 @@ fn a_later_frame_fills_doubtful_places_only_when_it_is_close() {
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
                 moved: Vec::new(),
+                vague: Vec::new(),
             };
             pipeline.reading(rules, set);
         }

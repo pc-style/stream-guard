@@ -137,7 +137,7 @@ impl Filler {
                 .iter()
                 .filter(|(i, _)| doubtful[*i].window == window.id);
             let own = own.flat_map(|(_, part)| visible.iter().filter_map(|area| area.and(part)));
-            let covered: usize = own.map(|area| area.size()).sum();
+            let covered = size_together(own);
             let size: usize = visible.iter().map(Area::size).sum();
             // One that can't be read stays covered, so its last picture would only get older.
             if window.unreadable.is_some() || covered as f64 <= MOST_COVERED * size as f64 {
@@ -209,6 +209,19 @@ impl Filler {
             })
         });
     }
+}
+
+/// How many pixels are in at least one of these.
+fn size_together(areas: impl Iterator<Item = Area>) -> usize {
+    let mut all: Vec<Area> = Vec::new();
+    for area in areas {
+        let mut new = vec![area];
+        for other in all.iter().filter(|other| area.and(other).is_some()) {
+            new = new.iter().flat_map(|part| part.minus(other)).collect();
+        }
+        all.extend(new);
+    }
+    all.iter().map(Area::size).sum()
 }
 
 /// Where covers get painted. `None` when a place is unknown, or when the frame is damaged.
@@ -769,6 +782,25 @@ mod tests {
         let frame = filled(&mut filler, frame, &left);
         let ink = (4..16).flat_map(|y| (0..192).map(move |x| (x, y)));
         assert!(ink.into_iter().all(|(x, y)| at(&frame, x, y)[3] == 0xFF));
+    }
+
+    #[test]
+    fn what_is_covered_twice_counts_once() {
+        let area = |x: (usize, usize), y: (usize, usize)| Area { x, y };
+        let all = [
+            area((0, 30), (0, 100)),
+            area((10, 40), (50, 150)),
+            area((10, 40), (50, 150)),
+            area((0, 40), (90, 110)),
+            area((60, 70), (0, 10)),
+        ];
+        let is_in = |x: usize, y: usize| {
+            let holds = |a: &Area| (a.x.0..a.x.1).contains(&x) && (a.y.0..a.y.1).contains(&y);
+            all.iter().any(holds)
+        };
+        let count = (0..200).flat_map(|y| (0..100).map(move |x| (x, y)));
+        let count = count.filter(|&(x, y)| is_in(x, y)).count();
+        assert_eq!(size_together(all.into_iter()), count);
     }
 
     #[test]

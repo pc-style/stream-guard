@@ -25,6 +25,20 @@ pub trait TextReader {
     fn moved(&self) -> Vec<Moved> {
         Vec::new()
     }
+
+    /// Where the texts can be for which `locate` gave a place that isn't certain.
+    fn vague(&self) -> Vec<Vague> {
+        Vec::new()
+    }
+}
+
+/// An area that a located text can be anywhere in. A text behind a bar at the top of a page can move
+/// there without anyone noticing, and viewers may see it through the bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vague {
+    /// The [`WindowReading::id`].
+    pub window: u64,
+    pub area: Rect,
 }
 
 /// A text that wasn't where it was read any more when it was located.

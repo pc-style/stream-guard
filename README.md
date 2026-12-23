@@ -50,6 +50,7 @@ These can still show in the picture that viewers get:
 - On Linux, text that such a page moves and then removes again before its place was checked.
 - On a Mac, text that such a page slides out from behind another window, until it is checked again. That takes a few seconds, or longer when many secrets are behind that window or the page answers slowly. In 216 tries, with 42 addresses there, it was always covered.
 - On a Mac, text that ignores the mouse and that such a page slides out from behind another window of the same browser.
+- A single text behind a bar at the top of such a page, when it starts to ignore the mouse there and then slides out.
 - On Windows, any text that such a page slides to another place. The cover can stay behind.
 - On Windows, previews of files in File Explorer, and what an overlay shows that lies over most of the screen and lets clicks through.
 - In Firefox on Linux, text in a code editor or terminal that is part of a web page.

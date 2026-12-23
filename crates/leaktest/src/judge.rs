@@ -189,10 +189,13 @@ impl<'a> Judge<'a> {
         here: (&[u8], Letter),
     ) -> Outline {
         let height = here.0.len() / 4 / self.width;
-        let places = self.markers.iter().enumerate().filter_map(|(at, marker)| {
+        let shown = self.markers.iter().enumerate().filter_map(|(at, marker)| {
             let marker = marker.as_ref()?;
             let secrets = self.layouts.get(&(marker.tab, marker.n))?;
             let other = (*secrets.get(i)?.get(j)?)?;
+            Some((at, marker, other))
+        });
+        let places = shown.clone().filter_map(|(at, marker, other)| {
             let is_whole = (2..4).all(|i| (other[i] - letter[i]).abs() < 0.1);
             let [x, y, w, h] = marker.place(&other);
             // A part of the window can be past the edge of the display.
@@ -205,6 +208,11 @@ impl<'a> Judge<'a> {
             first.max(captured) - first.min(captured)
         };
         let Some((at, there)) = places.min_by_key(distance) else {
+            // This is the part of it on one side of an edge, and nothing says which.
+            let is_cut = |(.., other): (_, _, Letter)| (2..4).any(|i| other[i] > letter[i] + 0.1);
+            if shown.clone().any(is_cut) {
+                return Outline::default();
+            }
             return outline(here, here, self.width);
         };
         let picture = || self.shots[at].picture.unpack();
