@@ -291,6 +291,55 @@ async function underBar(className, ...stops) {
   await sleep(700);
 }
 
+/** A page scrolls a secret sideways behind one of two bars, and then moves it straight behind the other. */
+async function sideways(width, height) {
+  const at = (left, ...parts) =>
+    el('div', { className: 'movable', style: `position:absolute;top:58px;left:${left}px` }, ...parts);
+  const line = at(620, hidden(SECRET.phone));
+  show(at(420, 'Call'), line, at(1000, 'soon'), el('div', { style: 'width:2400px;height:600px' }));
+  for (const left of [210, 810]) {
+    const size = `left:${left}px;right:auto;width:${width}px;height:${height}px;padding-top:14px`;
+    stage.append(el('div', { className: 'bar clear', style: size }, 'A bar'));
+  }
+  await sleep(1200);
+  await animate(350, t => scrollTo(Math.round(400 * easeOut(t)), 0));
+  await sleep(2500);
+  line.style.transform = 'translate(620px)';
+  await sleep(2500);
+}
+
+/** While one row is dragged, all of them let the mouse through, and some make room for it. */
+async function makeRoom(role) {
+  const row = (...parts) => el('div', { className: 'row movable' }, ...parts);
+  // The places of the rows, with a number beside each, stay where they are when the rows move. Unless
+  // they are links, some have a button behind the row. The page names a link instead of the text in it,
+  // so the secret isn't in one, and neither is the label, which isn't dragged.
+  const place = (row, i) => {
+    const kind = [own, label].includes(row) ? 'group' : role;
+    return el('div', { role: kind, tabIndex: 0, style: 'position:relative' },
+      el('span', { style: 'position:absolute;left:-60px;margin-top:14px' }, `${i + 1}.`),
+      ...(role === 'link' || i % 2 ? [] : [el('button', { style: 'position:absolute;inset:0' })]), row);
+  };
+  const rows = Array.from({ length: 20 }, (_, i) =>
+    (i === 5 ? row('Write to ', hidden(SECRET.email2)) : row(`Task ${i + 1} of this week`)));
+  const [own, label] = [rows[5], rows[7]];
+  label.textContent = 'For later this week';
+  const dragged = rows.filter(row => row !== label);
+  for (const row of dragged) row.style.zIndex = 1;
+  show(title('This week'), ...rows.map(place), prose(0), prose(1));
+  stage.append(el('div', { className: 'bar', style: 'z-index:2' }, 'A bar that stays in place'));
+  await sleep(1200);
+  await glide(Math.round(rows[5].getBoundingClientRect().top) - 12, 350, easeOut);
+  await sleep(2000);
+  for (const row of dragged) row.classList.add('through');
+  // Without a pause, Chromium notices where the first step goes when the rows are links.
+  if (role === 'link') await sleep(600);
+  await animate(250, t => {
+    for (const row of dragged.slice(5)) row.style.transform = `translateY(${Math.round(240 * easeOut(t))}px)`;
+  });
+  await sleep(2500);
+}
+
 async function type(target, text) {
   target.focus();
   for (const key of text) {
@@ -376,21 +425,8 @@ const scenes = {
     await sleep(2500);
   },
 
-  /** The same on a page that has scrolled sideways. */
-  async 'sideways between clear headers'() {
-    const at = (left, ...parts) =>
-      el('div', { className: 'movable', style: `position:absolute;top:58px;left:${left}px` }, ...parts);
-    const line = at(620, hidden(SECRET.phone));
-    show(at(420, 'Call'), line, at(1000, 'soon'), el('div', { style: 'width:2400px;height:600px' }));
-    for (const left of [210, 810]) {
-      stage.append(el('div', { className: 'bar clear', style: `left:${left}px;right:auto;width:365px;padding-top:14px` }, 'A bar'));
-    }
-    await sleep(1200);
-    await animate(350, t => scrollTo(Math.round(400 * easeOut(t)), 0));
-    await sleep(2500);
-    line.style.transform = 'translate(620px)';
-    await sleep(2500);
-  },
+  'sideways between clear headers': () => sideways(365, 90),
+  'sideways between clear columns': () => sideways(200, 500),
 
   async 'rows trade places'() {
     const row = (...parts) => el('div', { className: 'row' }, ...parts);
@@ -436,31 +472,8 @@ const scenes = {
     await sleep(700);
   },
 
-  /** While one row is dragged, all of them let the mouse through, and some make room for it. */
-  async 'rows make room under a header'() {
-    const row = (...parts) => el('div', { className: 'row movable' }, ...parts);
-    // The places of the rows, with a number beside each, stay where they are when the rows move. Some
-    // have a button behind the row, and one has a label that isn't dragged.
-    const place = (row, i) => el('div', { role: 'group', tabIndex: 0, style: 'position:relative' },
-      el('span', { style: 'position:absolute;left:-60px;margin-top:14px' }, `${i + 1}.`),
-      ...(i % 2 ? [] : [el('button', { style: 'position:absolute;inset:0' })]), row);
-    const rows = Array.from({ length: 20 }, (_, i) =>
-      (i === 5 ? row('Write to ', hidden(SECRET.email2)) : row(`Task ${i + 1} of this week`)));
-    const label = rows[7];
-    label.textContent = 'For later this week';
-    const dragged = rows.filter(row => row !== label);
-    for (const row of dragged) row.style.zIndex = 1;
-    show(title('This week'), ...rows.map(place), prose(0), prose(1));
-    stage.append(el('div', { className: 'bar', style: 'z-index:2' }, 'A bar that stays in place'));
-    await sleep(1200);
-    await glide(Math.round(rows[5].getBoundingClientRect().top) - 12, 350, easeOut);
-    await sleep(2000);
-    for (const row of dragged) row.classList.add('through');
-    await animate(250, t => {
-      for (const row of dragged.slice(5)) row.style.transform = `translateY(${Math.round(240 * easeOut(t))}px)`;
-    });
-    await sleep(2500);
-  },
+  'rows make room under a header': () => makeRoom('group'),
+  'links make room under a header': () => makeRoom('link'),
 
   /** A column that stays in place hides the first half of a text, which then slides to the side. */
   async 'half under a column'() {

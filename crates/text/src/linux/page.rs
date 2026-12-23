@@ -59,10 +59,9 @@ const ANSWER: Duration = Duration::from_millis(3);
 /// How long to wait for the text's own answer.
 const PATIENCE: Duration = Duration::from_millis(25);
 
-/// How many readings in a row have to confirm a text that wasn't where Chromium said, and how long to
-/// wait before asking once more when it doesn't look the same there. While the page is slow, one of
-/// them can take an old answer for that.
-const DOUBT: (u32, Duration) = (2, Duration::from_millis(100));
+/// For how long the page has to go on confirming a text that wasn't where Chromium said. While the
+/// page is slow, an old answer can pass for that once.
+const DOUBT: Duration = Duration::from_millis(200);
 
 /// How far a text may be seen from where Chromium had it.
 const SLACK: f64 = 2.0;
@@ -185,17 +184,16 @@ struct Known {
     misses: (u32, Option<Instant>),
     /// Whether the page itself has said where all of it is.
     is_confirmed: bool,
-    /// How many readings in a row have to confirm it before that counts.
-    doubt: u32,
+    /// Whether it wasn't where Chromium said. Then the page has to confirm it for a while, and
+    /// `shown_since` is when it began to.
+    is_doubtful: bool,
+    shown_since: Option<Instant>,
     /// Where all texts in the window were in the last reading that has it in such a place.
     found: Option<Rc<Places<Element>>>,
     /// When a reading last looked for it.
     watched: Instant,
-    /// Where in the window it was seen last when Chromium had it elsewhere, and everywhere that
-    /// Chromium had it around then.
-    elsewhere: Option<(Rect, Rect)>,
-    /// Whether it was seen where Chromium didn't have it before or after that. Then the page has moved
-    /// it, and what was found before says nothing about where it is.
+    /// Whether it was seen where Chromium didn't have it. Then the page may have moved it, and what
+    /// was found before says nothing about where it is.
     is_apart: bool,
     /// Whether it is behind another part of the page, such as a bar at the top.
     is_behind: bool,
@@ -205,19 +203,19 @@ struct Known {
 impl Known {
     fn forget_found(&mut self) {
         (self.is_confirmed, self.found) = (false, None);
-        self.doubt = DOUBT.0;
+        self.confirm(false);
     }
 
     /// Takes note of whether the page has it where Chromium says. Returns whether that is certain.
     fn confirm(&mut self, is_there: bool) -> bool {
-        self.doubt = if is_there {
-            self.doubt.saturating_sub(1)
-        } else {
-            DOUBT.0
-        };
-        let is_certain = is_there && self.doubt == 0;
-        self.is_apart &= !is_certain;
-        is_certain
+        if !is_there {
+            (self.is_doubtful, self.shown_since) = (true, None);
+            return false;
+        }
+        let since = *self.shown_since.get_or_insert_with(Instant::now);
+        self.is_doubtful &= since.elapsed() < DOUBT;
+        self.is_apart &= self.is_doubtful;
+        !self.is_doubtful
     }
 }
 
@@ -275,16 +273,6 @@ impl Pages {
         }
         self.stayed = that_stayed(&self.places, &places);
         self.places_before = mem::replace(&mut self.places, Rc::new(places));
-        for (element, text) in &mut self.texts {
-            if let Some(now) = self.places.get(element)
-                && let Some((seen, path)) = text.elsewhere.take()
-            {
-                text.is_apart |= !path
-                    .hull(&at_corner(now, &seen))
-                    .inflated(SLACK)
-                    .holds(&seen);
-            }
-        }
         self.texts.retain(|_, text| {
             text.looks.retain(|_, look| look.used.elapsed() < FORGET);
             text.used.elapsed() < FORGET
@@ -426,10 +414,10 @@ impl Pages {
             looks: HashMap::new(),
             misses: (0, None),
             is_confirmed: false,
-            doubt: 0,
+            is_doubtful: false,
+            shown_since: None,
             found: None,
             watched: now,
-            elsewhere: None,
             is_apart: false,
             is_behind: false,
             used: now,
@@ -645,16 +633,18 @@ impl Pages {
                 look.as_deref(),
             );
             if let Some((right, down)) = moved {
-                let mut seen = None;
                 let is_there = (right, down) == (0.0, 0.0);
-                if !is_there {
-                    seen = self.sighting(bus, window, piece, (right, down)).await;
+                let text = self.texts.get(&piece.element);
+                let mut is_apart = !is_there && text.is_some_and(|text| text.is_apart);
+                if !is_there && !is_apart {
+                    let asked = (&part, &places[..]);
+                    is_apart = !self.was_there(bus, window, asked, (right, down)).await;
                 }
                 if let Some(text) = self.texts.get_mut(&piece.element) {
-                    text.elsewhere = seen;
-                    text.is_apart = !is_there && (text.is_apart || seen.is_none());
+                    text.is_apart = is_apart;
                     if is_there {
-                        text.doubt = 0;
+                        text.misses = (0, None);
+                        (text.is_doubtful, text.is_behind) = (false, false);
                     }
                 }
                 return Some(
@@ -671,9 +661,7 @@ impl Pages {
             };
             let mut is_shown = false;
             if now == places {
-                let looks_new = self.looks_new(&piece.element, key, look.as_deref());
-                let asked = (&part, &places[..]);
-                is_shown = self.confirm(bus, window, &inside, asked, looks_new).await;
+                is_shown = self.confirm(bus, window, &inside, &part, &places).await;
                 let Some(after) = part.places(bus, &window.frame).await else {
                     return Some(last_place().await);
                 };
@@ -735,8 +723,7 @@ impl Pages {
     ) -> Option<Over> {
         let element = &part.piece.element;
         let text = self.texts.get(element)?;
-        let is_apart = text.is_apart || text.elsewhere.is_some();
-        let then = text.found.clone().filter(|_| !is_apart)?;
+        let then = text.found.clone().filter(|_| !text.is_apart)?;
         let (document, page) = (inside.last()?, self.page()?);
         let mut bars: Option<Rect> = None;
         let mut shown = None;
@@ -890,27 +877,21 @@ impl Pages {
         self.texts.get(element).is_some_and(|text| {
             let (count, last) = text.misses;
             let is_recent = last.is_some_and(|last| last.elapsed() < PAUSE);
-            count > TRIES && text.found.is_none() && text.doubt != 1 && is_recent
+            count > TRIES && text.found.is_none() && text.shown_since.is_none() && is_recent
         })
     }
 
-    /// Whether the page itself says that a text is where Chromium does. `looks_new` is whether what is
-    /// there doesn't look like the text did.
+    /// Whether the page itself says that a text is where Chromium does.
     async fn confirm(
         &mut self,
         bus: &Bus,
         window: &Shown,
         inside: &[Element],
-        (part, places): (&Part<'_>, &[Rect]),
-        looks_new: bool,
+        part: &Part<'_>,
+        places: &[Rect],
     ) -> bool {
         let piece = part.piece;
-        let mut shown = self.shown(bus, inside, part, places).await;
-        let is_doubtful = self.texts.get(&piece.element).is_some_and(|t| t.doubt > 0);
-        if shown.is_some() && is_doubtful && looks_new {
-            Timer::after(DOUBT.1).await;
-            shown = self.shown(bus, inside, part, places).await;
-        }
+        let shown = self.shown(bus, inside, part, places).await;
         if !self.is_certain(&piece.element, shown.is_some()) {
             return false;
         }
@@ -1268,34 +1249,37 @@ impl Pages {
         look::moved(pictures, &desktop.look(window, &look::around(places))?)
     }
 
-    /// Where in the window a text was seen, `shift` away from where Chromium has it now, and everywhere
-    /// that Chromium had it since the reading before. While a page scrolls, either can be ahead.
-    async fn sighting(
-        &self,
+    /// Whether Chromium has had a text where it was seen, `shift` away from `places`, since the reading
+    /// before. When a page begins to scroll, the picture can be ahead of that, but not once the page has
+    /// answered.
+    async fn was_there(
+        &mut self,
         bus: &Bus,
         window: &Shown,
-        piece: &Piece,
+        (part, places): (&Part<'_>, &[Rect]),
         (right, down): (f64, f64),
-    ) -> Option<(Rect, Rect)> {
-        let now = app::extents(bus, &piece.element, false).await.ok()?;
-        let now = piece.placement.place(&now).intersection(&window.frame)?;
-        let now = now.moved(-window.frame.x, -window.frame.y);
+    ) -> bool {
+        let piece = part.piece;
         let before = [&self.places_before, &self.places].map(|all| all.get(&piece.element));
-        let before = before.into_iter().flatten();
-        let path = before.fold(now, |path, place| path.hull(&at_corner(place, &now)));
-        Some((now.moved(right, down), path))
-    }
-
-    /// Whether a part of a text is known to look different from what is `there`.
-    fn looks_new(&self, element: &Element, part: Span, there: Option<&[Picture]>) -> bool {
-        let look = self
-            .texts
-            .get(element)
-            .and_then(|text| text.looks.get(&part));
-        let pictures = look.and_then(|look| look.pictures.as_deref());
-        pictures
-            .zip(there)
-            .is_some_and(|(then, now)| !is_same(then, now))
+        let before: Vec<Rect> = before.into_iter().flatten().copied().collect();
+        let mut seen = None;
+        for has_answered in [false, true] {
+            if has_answered {
+                self.ask(bus, around(places, part)).await;
+            }
+            let now = app::extents(bus, &piece.element, false).await.ok();
+            let now = now.and_then(|now| piece.placement.place(&now).intersection(&window.frame));
+            let Some(now) = now else { return false };
+            let now = now.moved(-window.frame.x, -window.frame.y);
+            let seen = seen.get_or_insert(now.moved(right, down));
+            let path = before
+                .iter()
+                .fold(now, |path, place| path.hull(&at_corner(place, &now)));
+            if path.inflated(SLACK).holds(seen) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether another text that was located looks the same.

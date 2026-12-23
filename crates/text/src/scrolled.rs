@@ -123,19 +123,15 @@ pub(crate) fn around((x, y): (f64, f64), size: &Rect) -> Rect {
 }
 
 /// Where a text can be that went behind `bar` with both ends. The page may have moved it from there
-/// under another bar, and then only that one shows. Bars that lie across the `page` have others beside
-/// them, and columns have them above and below. What could be either has both.
+/// under another bar, and then only that one shows. There can be one beside any bar, and also above
+/// or below one that doesn't clearly lie across the `page`.
 pub(crate) fn behind(bar: &Rect, page: &Rect) -> Vec<Rect> {
     const CLEARLY: f64 = 2.0;
-    let across = Rect::new(page.x, bar.y, page.w, bar.h);
-    let down = Rect::new(bar.x, page.y, bar.w, page.h);
-    if bar.w >= CLEARLY * bar.h {
-        vec![across]
-    } else if bar.h >= CLEARLY * bar.w {
-        vec![down]
-    } else {
-        vec![across, down]
+    let mut areas = vec![Rect::new(page.x, bar.y, page.w, bar.h)];
+    if bar.w < CLEARLY * bar.h {
+        areas.push(Rect::new(bar.x, page.y, bar.w, page.h));
     }
+    areas
 }
 
 /// Whether something moved up or down rather than sideways.
@@ -286,9 +282,11 @@ mod tests {
             Rect::new(20.0, 100.0, 100.0, 200.0),
         );
         assert_eq!(behind(&header, &VIEW), [Rect::new(0.0, 10.0, 600.0, 40.0)]);
-        assert_eq!(behind(&column, &VIEW), [Rect::new(20.0, 0.0, 100.0, 400.0)]);
-        let either = Rect::new(20.0, 100.0, 199.0, 100.0);
-        assert_eq!(behind(&either, &VIEW).len(), 2);
+        let both = [
+            Rect::new(0.0, 100.0, 600.0, 200.0),
+            Rect::new(20.0, 0.0, 100.0, 400.0),
+        ];
+        assert_eq!(behind(&column, &VIEW), both);
     }
 
     #[test]

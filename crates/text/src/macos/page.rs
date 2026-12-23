@@ -627,12 +627,14 @@ impl Checks {
             if !front.lets_ask(page, point, limits) {
                 continue;
             }
-            match self.shown_at(page, next, point, limits) {
-                Ok(Some(Shown::Itself)) => is_next = true,
-                // That says where the link or button is, but not the text in it.
-                Ok(Some(Shown::Control(_))) => {}
-                _ => return false,
+            // A link or button around it says nothing about the text in it.
+            if !matches!(
+                self.shown_at(page, next, point, limits),
+                Ok(Some(Shown::Itself))
+            ) {
+                return false;
             }
+            is_next = true;
         }
         is_next
     }
