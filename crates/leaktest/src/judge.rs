@@ -79,6 +79,38 @@ pub struct Judge<'a> {
     near: BTreeMap<usize, Vec<u8>>,
 }
 
+impl Look {
+    fn new(outlines: &[((usize, usize), Outline)], covered: Option<f64>) -> Self {
+        let shown = outlines.iter().filter(|(_, o)| o.steps >= FEWEST_STEPS);
+        let seen: HashSet<(usize, usize)> = shown
+            .clone()
+            .filter(|(_, o)| o.is_alike())
+            .map(|(which, _)| *which)
+            .collect();
+        let has_next = |(i, j): (usize, usize)| {
+            seen.contains(&(i, j + 1)) || j > 0 && seen.contains(&(i, j - 1))
+        };
+        let is_readable = |(which, o): &&((usize, usize), Outline)| {
+            o.is_same() || seen.contains(which) && has_next(*which)
+        };
+        Self {
+            reported: outlines.len(),
+            on_screen: shown.clone().count(),
+            readable: shown.filter(is_readable).count(),
+            covered,
+        }
+    }
+}
+
+/// The letters of all secrets that show, each with the number of its secret and its own.
+fn letters(secrets: &[Vec<Option<Letter>>]) -> impl Iterator<Item = ((usize, usize), Letter)> {
+    let all = secrets.iter().enumerate();
+    all.flat_map(|(i, letters)| {
+        let letters = letters.iter().enumerate();
+        letters.filter_map(move |(j, letter)| Some(((i, j), (*letter)?)))
+    })
+}
+
 impl<'a> Judge<'a> {
     pub fn new(shots: &'a [Shot], layouts: &'a Layouts, width: usize) -> Self {
         let marker = |shot: &Shot| Marker::find(&shot.picture.unpack(), width);
@@ -113,67 +145,76 @@ impl<'a> Judge<'a> {
             self.near.entry(i).or_insert_with(picture);
         }
 
-        // When the marker is covered, the picture with the most pixels in common is the right
-        // one: covers can only take pixels away from it.
-        let best = self
-            .near
-            .iter()
-            .map(|(&i, pixels)| (pixels, &self.markers[i]))
-            .filter(|(pixels, marker)| {
-                pixels.len() == output.len() && (shown.is_none() || **marker == shown)
-            })
-            .map(|(pixels, marker)| (same_pixels(pixels, output), pixels, marker))
-            .max_by_key(|(same, ..)| *same);
-        let (screen, marker, covered) = match best {
-            Some((same, pixels, Some(marker))) => (
-                Some(pixels.as_slice()),
-                *marker,
-                Some(1.0 - same as f64 / (output.len() / 4) as f64),
-            ),
-            // The browser can draw twice in a few milliseconds, and the test may miss one of the
-            // two. The marker still says where the letters are.
-            _ => (None, shown?, None),
-        };
-        let secrets = self.layouts.get(&(marker.tab, marker.n))?;
+        // Covers and older parts can only take away pixels of the right picture. The marker can be in
+        // such a part, so a letter must not show where any of these pictures has it.
+        let mut looks: Vec<(usize, Look)> = Vec::new();
+        for (&i, screen) in &self.near {
+            let marker = self.markers[i].filter(|_| screen.len() == output.len());
+            let Some(marker) = marker else { continue };
+            let Some(secrets) = self.layouts.get(&(marker.tab, marker.n)) else {
+                continue;
+            };
+            let outlines = letters(secrets).map(|(which, letter)| {
+                let place = marker.place(&letter);
+                let mut outline = outline((screen, place), (output, place), self.width);
+                let shows = outline.is_same() || outline.is_alike();
+                let shows = shows && outline.steps >= FEWEST_STEPS;
+                if shows && self.is_other_text(output, i, place) {
+                    outline = Outline {
+                        steps: outline.steps,
+                        ..Outline::default()
+                    };
+                }
+                (which, outline)
+            });
+            let same = same_pixels(screen, output);
+            let covered = 1.0 - same as f64 / (output.len() / 4) as f64;
+            looks.push((
+                same,
+                Look::new(&outlines.collect::<Vec<_>>(), Some(covered)),
+            ));
+        }
+        // The browser can draw twice in a few milliseconds, and the test may miss one of the two. The
+        // marker still says where the letters are.
+        let is_missed = !near.iter().any(is_shown);
+        if let Some(marker) = shown.filter(|_| is_missed) {
+            let secrets = self.layouts.get(&(marker.tab, marker.n))?;
+            let outlines = letters(secrets).map(|(which, letter)| {
+                let here = (output, marker.place(&letter));
+                let outline = self.compare_elsewhere(captured, which, &letter, here);
+                (which, outline)
+            });
+            looks.push((usize::MAX, Look::new(&outlines.collect::<Vec<_>>(), None)));
+        }
+        let readable = looks.iter().map(|(_, look)| look.readable).max()?;
+        let (_, best) = looks.into_iter().max_by_key(|(same, _)| *same)?;
+        Some(Look { readable, ..best })
+    }
 
-        let letters = secrets.iter().enumerate().flat_map(|(i, letters)| {
-            let letters = letters.iter().enumerate();
-            letters.filter_map(move |(j, letter)| Some(((i, j), (*letter)?)))
-        });
-        let outlines: Vec<((usize, usize), Outline)> = match screen {
-            Some(screen) => letters
-                .map(|(which, letter)| {
-                    let place = marker.place(&letter);
-                    (which, outline((screen, place), (output, place), self.width))
-                })
-                .collect(),
-            None => letters
-                .map(|(which, letter)| {
-                    let here = (output, marker.place(&letter));
-                    (
-                        which,
-                        self.compare_elsewhere(captured, which, &letter, here),
-                    )
-                })
-                .collect(),
+    /// Whether the output shows other text where picture `i` has a letter of a secret: there and around
+    /// it, the output shows the text of another picture that has no secret there. When picture `i` shows
+    /// that text too, the other picture may still have the secret, so it says nothing.
+    fn is_other_text(&self, output: &[u8], i: usize, letter: Letter) -> bool {
+        let [x, y, w, h] = letter;
+        let around = [x - w, y, 3.0 * w, h];
+        let is_near = |[left, top, w, h]: Letter| {
+            left < around[0] + around[2]
+                && around[0] < left + w
+                && top < around[1] + around[3]
+                && around[1] < top + h
         };
-        let shown = outlines.iter().filter(|(_, o)| o.steps >= FEWEST_STEPS);
-        let seen: HashSet<(usize, usize)> = shown
-            .clone()
-            .filter(|(_, o)| o.is_alike())
-            .map(|(which, _)| *which)
-            .collect();
-        let has_next = |(i, j): (usize, usize)| {
-            seen.contains(&(i, j + 1)) || j > 0 && seen.contains(&(i, j - 1))
-        };
-        let is_readable = |(which, o): &&((usize, usize), Outline)| {
-            o.is_same() || seen.contains(which) && has_next(*which)
-        };
-        Some(Look {
-            reported: outlines.len(),
-            on_screen: shown.clone().count(),
-            readable: shown.filter(is_readable).count(),
-            covered,
+        self.near.iter().any(|(&j, other)| {
+            let marker = self.markers[j].filter(|_| other.len() == output.len());
+            let secrets = marker.and_then(|marker| self.layouts.get(&(marker.tab, marker.n)));
+            let Some((marker, secrets)) = marker.zip(secrets) else {
+                return false;
+            };
+            let shows_text = |picture, area| shows_text_of(picture, other, area, self.width);
+            [letter, around]
+                .iter()
+                .all(|&area| shows_text(output, area))
+                && !shows_text(&self.near[&i], around)
+                && !letters(secrets).any(|(_, letter)| is_near(marker.place(&letter)))
         })
     }
 
@@ -237,6 +278,16 @@ impl<'a> Judge<'a> {
         };
         parts.into_iter().max_by_key(left).unwrap_or_default()
     }
+}
+
+/// Whether an output shows the text that a picture has in an area, and hardly anything else. Almost half
+/// can be missing, because the engine covers parts and puts others together from several pictures.
+fn shows_text_of(output: &[u8], picture: &[u8], area: Letter, width: usize) -> bool {
+    let expected = outline((picture, area), (output, area), width);
+    let shown = outline((output, area), (picture, area), width);
+    shown.steps >= FEWEST_STEPS
+        && expected.alike * 2 > expected.steps
+        && shown.alike * 4 >= shown.steps * 3
 }
 
 fn same_pixels(a: &[u8], b: &[u8]) -> usize {
@@ -458,6 +509,11 @@ mod tests {
 
     /// Judges `output` when the screen showed the secret at 100, then 20 ms later at 140.
     fn look(output: &Picture) -> Option<Look> {
+        look_after(Picture::page(2, 140), output)
+    }
+
+    /// The same when the screen looked like `second` then.
+    fn look_after(second: Picture, output: &Picture) -> Option<Look> {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let shot = |picture: Picture, first, last| Shot {
@@ -465,10 +521,7 @@ mod tests {
             last: at(last),
             picture: Packed::new(picture.0.as_flattened()),
         };
-        let shots = [
-            shot(Picture::page(1, 100), 0, 20),
-            shot(Picture::page(2, 140), 20, 40),
-        ];
+        let shots = [shot(Picture::page(1, 100), 0, 20), shot(second, 20, 40)];
         let layouts = [(1, 100.0), (2, 140.0), (3, 180.0)]
             .map(|(n, x)| ((1, n), letters(x)))
             .into();
@@ -568,6 +621,48 @@ mod tests {
         assert_eq!(readable(late), 2);
         let marker_covered_too = Picture::page(2, 140).covered(0..128, 0..HEIGHT, INK);
         assert_eq!(readable(marker_covered_too), 2);
+    }
+
+    #[test]
+    fn a_letter_from_an_older_picture_counts_unless_other_text_is_there() {
+        let covered = |picture: &Picture| picture.clone().covered(148..170, 30..50, INK);
+        let bars = |starts: [usize; 2]| {
+            let mut picture = Picture::page(2, 140);
+            for x in starts {
+                picture.fill(x..x + 2, 34..46, INK);
+            }
+            picture
+        };
+        let readable = |second: Picture, output: &Picture| {
+            let look = look_after(second, output).expect("the marker is known");
+            look.readable
+        };
+        // The letters of the first picture are still there, but the screen has nothing there now.
+        let old = covered(&bars([112, 120]));
+        assert_eq!(readable(Picture::page(2, 140), &old), 2);
+        // Text on the screen begins with the same letter.
+        let other = bars([112, 119]);
+        assert_eq!(readable(other.clone(), &covered(&other)), 0);
+        // Five of its twelve rows are missing.
+        let torn = covered(&other).covered(105..140, 34..39, PAPER);
+        assert_eq!(readable(other.clone(), &torn), 0);
+        // It isn't what the output shows.
+        assert_eq!(readable(other.clone(), &old), 2);
+        // Nothing next to the letter says whose it is.
+        let alone = covered(&other).covered(118..128, 30..50, PAPER);
+        assert_eq!(readable(other.clone(), &alone), 1);
+        // The second letter is the secret's.
+        let mixed = covered(&other).covered(120..122, 34..46, INK);
+        assert_eq!(readable(other, &mixed), 1);
+        // The secret shows through other text.
+        let above = bars([115, 123]);
+        let mut both = covered(&above);
+        for x in [112, 120] {
+            both.fill(x..x + 2, 34..46, INK);
+        }
+        assert_eq!(readable(above, &both), 2);
+        // The screen still shows the secret, but the page doesn't say so.
+        assert_eq!(readable(bars([112, 120]), &old), 2);
     }
 
     #[test]

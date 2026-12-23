@@ -214,14 +214,26 @@ impl Timeline {
         let near = self.readings.range(before..=after).map(|r| (r, &r.covers));
         let later = self.readings.range(before + 1..).map(|r| (r, &r.arrivals));
         let located = near.chain(later).flat_map(|(reading, covers)| {
-            // As wide as the window means that the app doesn't know where in there it is.
-            let is_place = |c: &&Cover| {
-                let window = frame_of(&reading.windows, c.window);
-                !is_window(c) && window.is_none_or(|window| c.rect.w < window.w)
-            };
-            covers.iter().filter(is_place)
+            let covers = covers.iter();
+            covers.filter(|cover| reading.has_place(cover))
         });
         without_repeats(located.cloned().collect())
+    }
+
+    /// The secrets that didn't move around `captured`: the last reading before it and the first one
+    /// after it have them in the same places, and nowhere else.
+    pub fn resting(&self, captured: Instant) -> Vec<Cover> {
+        let before = self.readings.iter().rfind(|r| r.finished <= captured);
+        let after = self.readings.iter().find(|r| r.started >= captured);
+        let (Some(before), Some(after)) = (before, after) else {
+            return Vec::new();
+        };
+        let places = |reading: &Entry, cover: &Cover| -> Vec<Rect> {
+            let same = |c: &&Cover| (c.window, c.key) == (cover.window, cover.key);
+            reading.covers.iter().filter(same).map(|c| c.rect).collect()
+        };
+        let rests = |c: &&Cover| after.has_place(c) && places(before, c) == places(after, c);
+        after.covers.iter().filter(rests).cloned().collect()
     }
 
     /// Whether a reading has begun so long after a frame captured at `captured` that it knows all
@@ -365,6 +377,13 @@ impl Timeline {
 }
 
 impl Entry {
+    /// Whether this says where in its window a secret is. As wide as the window means that the app
+    /// doesn't know that.
+    fn has_place(&self, cover: &Cover) -> bool {
+        let window = frame_of(&self.windows, cover.window);
+        !is_window(cover) && window.is_none_or(|window| cover.rect.w < window.w)
+    }
+
     /// Works out how the covers of `before` turned into the covers of this reading. Those that are
     /// in `edited` turned up or vanished in their place.
     fn compare(&mut self, before: &Entry, edited: &[Cover]) {
@@ -1705,6 +1724,31 @@ mod tests {
             &rects(&timeline, zero + ms(500)),
             a[0].rect.hull(&b[0].rect)
         ));
+    }
+
+    #[test]
+    fn a_secret_rests_when_the_readings_around_a_frame_agree_on_all_its_places() {
+        let room = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let still = secret(1, 50.0, 100.0);
+        let (from, to) = (secret(2, 50.0, 200.0), secret(2, 50.0, 230.0));
+        let copies = [secret(3, 50.0, 300.0), secret(3, 50.0, 400.0)];
+        let whole = wide_secret(4, 0.0, 500.0, 800.0);
+        let [one, two] = copies.clone();
+        let zero = Instant::now();
+        let first = [still.clone(), from, one.clone(), whole.clone()];
+        let second = [still.clone(), to.clone(), one.clone(), two.clone(), whole];
+        let readings: [(u64, u64, &[Cover]); 3] = [
+            (0, 10, &first),
+            (1000, 1010, &second),
+            (2000, 2010, &second),
+        ];
+        let timeline = timeline_with(zero, &[seen(1, room)], &readings);
+        let resting = |at| timeline.resting(zero + ms(at));
+        // One moved, one has a second place, and one can be anywhere in the window.
+        assert_eq!(resting(500), slice::from_ref(&still));
+        assert_eq!(resting(1500), [still, to, one, two]);
+        // Nothing says yet that they stayed there.
+        assert!(resting(2500).is_empty());
     }
 
     /// Without a reading that knows where behind the bar the secret is.
