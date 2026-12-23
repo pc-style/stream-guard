@@ -22,8 +22,11 @@ const PAGE: &str = include_str!("page.html");
 const START_LIMIT: Duration = Duration::from_secs(30);
 const REPLY_LIMIT: Duration = Duration::from_secs(20);
 
-/// Where each letter of each secret is, as x, y, width and height from the page's top left.
-pub type Secrets = Vec<Vec<[f32; 4]>>;
+/// Where a letter is, as x, y, width and height from the page's top left.
+pub type Letter = [f32; 4];
+
+/// The letters of each secret, without a place where one doesn't show.
+pub type Secrets = Vec<Vec<Option<Letter>>>;
 
 /// What the page reported for each of its pictures, by tab and number.
 pub type Layouts = HashMap<(u8, u16), Secrets>;

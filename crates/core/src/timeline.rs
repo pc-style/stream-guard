@@ -185,6 +185,34 @@ impl Timeline {
         Verdict::Checked(without_repeats(covers))
     }
 
+    /// The covers of a checked frame that readings right around it found in their place. The others
+    /// are for where a secret may have been.
+    pub fn located(&self, captured: Instant) -> Vec<Cover> {
+        let after = |r: &Entry| r.started >= captured + TEXT_BEHIND;
+        let after = self.readings.iter().position(after);
+        let (Some(before), Some(after)) = (self.first_needed(captured), after) else {
+            return Vec::new();
+        };
+        let near = self.readings.range(before..=after).map(|r| (r, &r.covers));
+        let later = self.readings.range(before + 1..).map(|r| (r, &r.arrivals));
+        let located = near.chain(later).flat_map(|(reading, covers)| {
+            // As wide as the window means that the app doesn't know where in there it is.
+            let is_place = |c: &&Cover| {
+                let window = frame_of(&reading.windows, c.window);
+                !is_window(c) && window.is_none_or(|window| c.rect.w < window.w)
+            };
+            covers.iter().filter(is_place)
+        });
+        without_repeats(located.cloned().collect())
+    }
+
+    /// Whether a reading has begun so long after a frame captured at `captured` that it knows all
+    /// places in it.
+    pub fn is_settled(&self, captured: Instant) -> bool {
+        let last = self.readings.back();
+        last.is_some_and(|r| r.started >= captured + PLACES_BEHIND)
+    }
+
     /// The windows that were open at `captured`, front to back, from the reading closest to it.
     /// Parts of the desktop are left out.
     pub fn windows(&self, captured: Instant) -> Vec<SeenWindow> {
@@ -1555,6 +1583,37 @@ mod tests {
     }
 
     /// The window moves with what is in it.
+    #[test]
+    fn only_the_places_right_before_and_after_a_frame_are_located() {
+        let room = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let [a, b, c] = [100.0, 200.0, 300.0].map(|y| [secret(1, 50.0, y)]);
+        let whole = [wide_secret(1, 0.0, 400.0, 800.0)];
+        let zero = Instant::now();
+        let readings: [(u64, u64, &[Cover]); 4] = [
+            (0, 10, &a),
+            (1000, 1010, &b),
+            (2000, 2010, &c),
+            (3000, 3010, &whole),
+        ];
+        let timeline = timeline_with(zero, &[seen(1, room)], &readings);
+        let located = |at| -> Vec<Rect> {
+            let located = timeline.located(zero + ms(at));
+            located.iter().map(|c| c.rect).collect()
+        };
+        assert_eq!(located(500), [a[0].rect, b[0].rect]);
+        assert_eq!(located(1500), [b[0].rect, c[0].rect]);
+        // As wide as the window, so it can be anywhere in there.
+        assert_eq!(located(2500), [c[0].rect]);
+        // Everything on the way is covered all the same.
+        assert!(hides(
+            &rects(&timeline, zero + ms(500)),
+            a[0].rect.hull(&b[0].rect)
+        ));
+
+        assert!(timeline.is_settled(zero + ms(2480)));
+        assert!(!timeline.is_settled(zero + ms(2481)));
+    }
+
     #[test]
     fn a_dragged_window_takes_its_secrets_along() {
         let drag = |at: &[(f64, bool)]| {

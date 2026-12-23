@@ -2,6 +2,11 @@
 
 Notable changes are documented here.
 
+## Unreleased
+
+- While you scroll fast, viewers see the page scroll instead of a grey window. When it goes by too fast for that, the window keeps its last picture for up to three seconds.
+- A secret behind a bar that stays at the top of a page no longer covers the whole window.
+
 ## 2.0.3
 
 - On a Mac, much less is covered while you scroll at a normal speed. Before, the whole window often turned grey. A fast scroll, or one that quickly changes direction, still covers most of it.

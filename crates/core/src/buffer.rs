@@ -25,7 +25,7 @@ pub struct DelayBuffer {
     delay: Duration,
     max_bytes: usize,
     /// In the order they were pushed, which isn't always the order they were captured.
-    held: Vec<Held>,
+    held: Vec<HeldFrame>,
     /// The pixels of the last frame in `held`, to find out what changed. Empty when that frame
     /// has left or was too large to keep a second time.
     last_pixels: Vec<u8>,
@@ -37,7 +37,8 @@ pub struct DelayBuffer {
     scratch: Vec<u8>,
 }
 
-struct Held {
+/// A frame in compressed pieces.
+pub struct HeldFrame {
     captured: Instant,
     width: u32,
     height: u32,
@@ -88,7 +89,7 @@ impl DelayBuffer {
         let keep_pixels = pixel_bytes <= self.max_bytes / 3;
         let limit = self.max_bytes - if keep_pixels { pixel_bytes } else { 0 };
 
-        let mut held = Held {
+        let mut held = HeldFrame {
             captured: frame.captured,
             width: frame.width,
             height: frame.height,
@@ -134,7 +135,7 @@ impl DelayBuffer {
         // Two pictures are always in memory: the newest, and the one about to leave. The rest is
         // for the pieces replaced in between, which stay until the frames before have left.
         let budget = limit.saturating_sub(2 * (shared + added)).max(1);
-        let replaced = self.held.last().map_or(0, Held::piece_bytes) - shared;
+        let replaced = self.held.last().map_or(0, HeldFrame::piece_bytes) - shared;
         let share = (replaced as f64 / budget as f64).min(1.0);
         // The burst has to fit as well.
         self.owed += (self.delay + burst).mul_f64(share);
@@ -155,22 +156,23 @@ impl DelayBuffer {
     /// be right.
     pub fn pop_ready(&mut self, now: Instant) -> Option<Frame> {
         let delay = self.delay;
-        let ready = |held: &Held| {
+        let ready = |held: &HeldFrame| {
             now.checked_duration_since(held.captured)
                 .is_some_and(|age| age >= delay)
         };
-        let leaves =
-            |held: &Held| ready(held) || held.captured.saturating_duration_since(now) > MAX_AHEAD;
+        let leaves = |held: &HeldFrame| {
+            ready(held) || held.captured.saturating_duration_since(now) > MAX_AHEAD
+        };
 
         if self.held.last().is_some_and(leaves) {
             self.last_pixels = Vec::new();
         }
-        let leaving: Vec<Held> = self.held.extract_if(.., |held| leaves(held)).collect();
+        let leaving: Vec<HeldFrame> = self.held.extract_if(.., |held| leaves(held)).collect();
         let frame = leaving
             .iter()
             .filter(|held| ready(held))
             .max_by_key(|held| held.captured)
-            .and_then(Held::unpack);
+            .and_then(HeldFrame::unpack);
         for held in leaving {
             self.held_bytes -= held.list_bytes();
             for piece in held.pieces {
@@ -180,6 +182,25 @@ impl DelayBuffer {
             }
         }
         frame
+    }
+
+    /// When each of the frames still held was captured.
+    pub fn times(&self) -> impl DoubleEndedIterator<Item = Instant> {
+        self.held.iter().map(|held| held.captured)
+    }
+
+    /// A copy of the frame captured at `captured`, if it is still held.
+    pub fn peek(&self, captured: Instant) -> Option<HeldFrame> {
+        let held = self.held.iter().find(|held| held.captured == captured)?;
+        Some(HeldFrame {
+            // Shared pieces would count as memory that is still in use here.
+            pieces: held
+                .pieces
+                .iter()
+                .map(|piece| Arc::from(&piece[..]))
+                .collect(),
+            ..*held
+        })
     }
 
     /// When the oldest frame still held was captured.
@@ -196,7 +217,7 @@ impl DelayBuffer {
     }
 }
 
-impl Held {
+impl HeldFrame {
     /// Memory used besides the pieces. Counted so that frames without changes can't pile up for
     /// free when nobody takes them out.
     fn list_bytes(&self) -> usize {
@@ -207,8 +228,12 @@ impl Held {
         self.pieces.iter().map(|piece| piece.len()).sum()
     }
 
+    pub fn captured(&self) -> Instant {
+        self.captured
+    }
+
     /// `None` when a piece is damaged, because a picture with a hole in it must not be shown.
-    fn unpack(&self) -> Option<Frame> {
+    pub fn unpack(&self) -> Option<Frame> {
         let mut pixels = vec![0; self.pixel_bytes];
         for (piece, out) in self.pieces.iter().zip(pixels.chunks_mut(PIECE)) {
             if decompress_into(piece, out).ok()? != out.len() {

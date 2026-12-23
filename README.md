@@ -33,7 +33,7 @@ To see how well it works with the apps you have open, run `pii-guard doctor`.
 
 Apps describe the text in their windows to screen readers. PII Guard reads the same description, looks for private text in it, and asks the app where that text is on screen. The delay gives it time to do this for each picture before anyone sees that picture.
 
-When it can't check something, it covers it. A window whose text can't be read is covered whole, and so is the whole picture when a check takes too long. [How PII Guard works](docs/architecture.md) has the details.
+When it can't check something, it covers it. A window whose text can't be read is covered whole, and so is the whole picture when a check takes too long. While you scroll fast, viewers may see the last picture of a window for up to three seconds. [How PII Guard works](docs/architecture.md) has the details.
 
 ## What it can miss
 

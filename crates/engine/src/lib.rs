@@ -20,14 +20,14 @@ use std::{
 };
 
 use pii_guard_capture::{Capture, FrameSink, Options};
-use pii_guard_core::TextReader;
+use pii_guard_core::{Filler, TextReader};
 
 pub use pii_guard_capture::{CaptureError, Display, displays};
 pub use pii_guard_core::{
     Config, Cover, CoverReason, Frame, Kind, ReadError, Rect, SeenWindow, Unreadable,
 };
 
-use pipeline::Pipeline;
+use pipeline::{Next, Pipeline};
 
 /// How long connecting to the system's accessibility interface may take.
 const READER_START: Duration = Duration::from_secs(10);
@@ -325,18 +325,19 @@ fn frame_sink(shared: &Arc<Shared>, capture: u64) -> FrameSink {
 fn send_outputs(shared: &Arc<Shared>, mut sink: OutputSink) {
     // Also when the sink panics, so that reading doesn't go on for nobody.
     let _stop = StopOnDrop(shared.clone());
-    while let Some(output) = next_output(shared) {
-        sink(output);
+    let mut filler = Filler::default();
+    while let Some(next) = next_output(shared) {
+        sink(next.paint(&mut filler));
     }
 }
 
 /// Waits for the next output. `None` when the engine is stopping.
-fn next_output(shared: &Shared) -> Option<Output> {
+fn next_output(shared: &Shared) -> Option<Next> {
     let mut pipeline = shared.lock();
     loop {
         let now = Instant::now();
-        if let Some(output) = pipeline.next(now) {
-            return Some(output);
+        if let Some(next) = pipeline.next(now) {
+            return Some(next);
         }
         if pipeline.stopping {
             return None;

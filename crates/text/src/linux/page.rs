@@ -55,6 +55,9 @@ const PATIENCE: Duration = Duration::from_millis(25);
 /// How often to look again for a text that moves while it is being located.
 const ATTEMPTS: usize = 2;
 
+/// How many times to look everywhere in the page for a text that isn't where Chromium says.
+const TRIES: u32 = 4;
+
 /// What a text looks like counts as known when it was the same twice, this long apart. The screen
 /// can show the page as it was a moment ago.
 const SURE_AFTER: Duration = Duration::from_millis(200);
@@ -136,6 +139,10 @@ struct Known {
     looks: HashMap<Span, Look>,
     /// How many times in a row it wasn't where Chromium said, and when that was last.
     misses: (u32, Option<Instant>),
+    /// Whether the page has said before where it is.
+    was_found: bool,
+    /// Whether it is behind another part of the page, such as a bar at the top.
+    is_behind: bool,
     used: Instant,
 }
 
@@ -322,6 +329,8 @@ impl Pages {
             inside: inside.clone(),
             looks: HashMap::new(),
             misses: (0, None),
+            was_found: false,
+            is_behind: false,
             used: now,
         };
         self.texts.insert(element.clone(), known);
@@ -563,22 +572,67 @@ impl Pages {
         if let Some(path) = path {
             return Some(rows(&path));
         }
-        self.lost = true;
-        self.is_covered = true;
+        let is_behind = self.is_behind(bus, &inside, &part).await;
         if let Some(text) = self.texts.get_mut(&piece.element) {
+            text.is_behind = is_behind && (text.is_behind || text.misses.0 >= TRIES);
+            if text.is_behind {
+                return Some(places);
+            }
             text.misses = (text.misses.0 + 1, Some(Instant::now()));
         }
+        self.lost = true;
+        self.is_covered = true;
         Some(rows(&window.frame))
+    }
+
+    /// Whether another part of the page is in front of a text that was found before. When the text
+    /// isn't anywhere else either, it is still where Chromium says.
+    async fn is_behind(&mut self, bus: &Bus, inside: &[Element], part: &Part<'_>) -> bool {
+        let text = self.texts.get(&part.piece.element);
+        if !text.is_some_and(|text| text.was_found) {
+            return false;
+        }
+        let (Some(document), Some(page)) = (inside.last(), self.page()) else {
+            return false;
+        };
+        let Some(ends) = part.ends(bus, inside).await else {
+            return false;
+        };
+        for point in ends {
+            let element = &part.piece.element;
+            let Some(mut front) = self.shown_at(bus, document, element, point).await else {
+                return false;
+            };
+            if front == *element || is_inside(bus, front.clone(), element).await {
+                continue;
+            }
+            if inside.contains(&front) {
+                return false;
+            }
+            // Up to what the two have in common.
+            while !inside.contains(&front) {
+                let frame = app::extents(bus, &front, false).await;
+                let above = parent(bus, &front).await;
+                let (Ok(frame), Ok(Some(above))) = (frame, above) else {
+                    return false;
+                };
+                // Behind something as large as the page, no search would find the text.
+                if above == *element || frame.w * frame.h > page.w * page.h / 2.0 {
+                    return false;
+                }
+                front = above;
+            }
+        }
+        true
     }
 
     /// Whether an element can't be confirmed however often one asks, as when the page lets the mouse
     /// through it. Then once in a while is enough.
     fn is_hopeless(&self, element: &Element) -> bool {
-        const TRIES: u32 = 4;
         const PAUSE: Duration = Duration::from_secs(1);
         self.texts.get(element).is_some_and(|text| {
             let (count, last) = text.misses;
-            count >= TRIES && last.is_some_and(|last| last.elapsed() < PAUSE)
+            count > TRIES && !text.is_behind && last.is_some_and(|last| last.elapsed() < PAUSE)
         })
     }
 
@@ -601,6 +655,7 @@ impl Pages {
             }
             if let Some(text) = self.texts.get_mut(&part.piece.element) {
                 text.misses = (0, None);
+                (text.was_found, text.is_behind) = (true, false);
             }
             return true;
         }
@@ -678,23 +733,31 @@ impl Pages {
         element: &Element,
         point: Point,
     ) -> bool {
-        let Some(mark) = self.mark(bus, document, element, point).await else {
+        let Some(found) = self.shown_at(bus, document, element, point).await else {
             return false;
         };
+        found == *element || is_inside(bus, found, element).await
+    }
+
+    /// What the page itself says is at a point inside of an element.
+    async fn shown_at(
+        &mut self,
+        bus: &Bus,
+        document: &Element,
+        element: &Element,
+        point: Point,
+    ) -> Option<Element> {
+        let mark = self.mark(bus, document, element, point).await?;
         let started = Instant::now();
         while started.elapsed() < PATIENCE {
-            let Some(found) = at(bus, document, point).await else {
-                return false;
-            };
-            if found == *element {
-                return true;
-            }
-            if found != mark {
-                return is_inside(bus, found, element).await;
+            let found = at(bus, document, point).await?;
+            if found == *element || found != mark {
+                return Some(found);
             }
             Timer::after(ANSWER / 6).await;
         }
-        false
+        // The page's answer must have come by now, so it was the same.
+        Some(mark)
     }
 
     /// Makes something else than the element the last answer, one that Chromium also gives for

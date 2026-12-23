@@ -9,7 +9,8 @@ PII Guard shows a delayed copy of the screen with private text covered. The dela
 3. Meanwhile `text` keeps reading the visible windows through the system's accessibility interface. Each reading records when it started and finished.
 4. `core` looks for secrets in the reading and asks the reader where each one sits on screen. The result is a set of covers for that reading.
 5. When the frame's delay is over, the timeline combines the covers of the readings around the moment it was captured. If a secret moved between two of them, the cover spans both positions and everything in between.
-6. The covers are painted into the frame, and the frame goes to the preview, the recording or OBS.
+6. Where a secret only may have been, the picture is filled in from one that viewers may see, if possible. [Filling in doubtful places](#filling-in-doubtful-places) says how.
+7. The covers are painted into the frame, and the frame goes to the preview, the recording or OBS.
 
 ## Which readings count for a frame
 
@@ -38,6 +39,18 @@ A cover belongs to a window, and only covers of the same window are compared. Wh
 - **The window couldn't be read for a while.** Positions from before that were never confirmed, so the whole window is covered from 520 ms earlier until it can be read again. If its secrets are then where they were, only they are covered in the frames before.
 
 The rule about replaced covers needs something to be covered before and after. A secret that is on screen only between two readings of a window without any other secrets is not noticed.
+
+## Filling in doubtful places
+
+Some covers are where a reading right before or after the frame located a secret. The others are for where one may have been: a path, a column, a whole window. While a page scrolls fast, those would hide most of it. So the engine shows something else there, but only what viewers may see anyway:
+
+1. It compares the frame with two pictures, in cells of 64 by 16 pixels, to find out how far the page has scrolled. One is what viewers saw last. The other is a later frame that is still waiting, once a reading started at least 520 ms after it.
+2. Where a cell looks the same as a place in one of them, it copies the pixels from there. What is covered in that picture stays covered.
+3. When more than a fifth of a window would still be covered, all of the window keeps its last picture, for up to three seconds. A window that can't be read doesn't.
+
+No pixel in a doubtful place comes from the frame itself. A wrong match can show an old part of the page, but nothing that is covered in the picture it is from. Only up and down are tried, so what moves sideways is covered or kept.
+
+A later frame is used up to a second and a half before it would leave the delay. When the beginning of a secret is typed there while the page scrolls, less time is left to recognise it. Only a cell that looks nearly the same without the new letters can show them.
 
 ## Typing
 
@@ -78,7 +91,7 @@ The OBS plugin is a source rather than a filter. It captures the screen itself, 
 
 ## The leak test
 
-`leaktest` runs the engine and Chrome on a desktop of their own and plays scenes with made-up secrets: scrolling, typing, dragging a window, a tooltip, two tabs. The page reports where each letter of each secret is, and draws a marker that names the report. So the test knows for every output frame which letters it must not show, and compares it with an unprotected picture of the same moment. It counts:
+`leaktest` runs the engine and Chrome on a desktop of their own and plays scenes with made-up secrets: scrolling, typing, dragging a window, a tooltip, two tabs. The page reports where each letter of each secret is, and draws a marker that names the report. When a window keeps its last picture, the marker is as old as that. So the test knows for every output frame which letters it must not show, and compares it with an unprotected picture of the same moment. It counts:
 
 - frames in which a letter can be read, and for how long
 - the share of the picture that is covered
@@ -107,6 +120,8 @@ A page can scroll between reading a text and asking for it. The macOS reader not
 Only the thing at the point is reported again, and not the box around it. So when a page moves a box that is completely filled by what is in it, and nothing else changes, the reader can't tell. Text that lets the mouse through can't be confirmed either, so a secret in it covers the whole window. On macOS Chrome can't say what is behind another of its own windows. A text with both ends behind one covers the whole window, but a text that is completely behind it counts as hidden. Covering the window for that too would hide every Chrome window that has an address behind another one. So a text can be missed when a page slides it out from behind such a window and it lets the mouse through.
 
 Some of those windows don't say that they hide everything behind them, because of round corners for example. A text that is completely behind one is covered where Chrome says it is, although nothing can confirm that. Covering the window instead would hide all of a browser whenever a small window of it is in front. So a text can be missed there in two cases: when a page moves it out from behind such a window and it lets the mouse through, and when a page moves it behind one that viewers can look through.
+
+A bar that stays at the top of a page hides text that scrolls under it. The page then shows the bar where Chrome says the text is, which looks as if the text had moved. If a part of the text still shows there, its place is right. If not, the macOS reader asks at points all over the page, close enough together to hit the text wherever it shows. When none of them finds it, it is still behind the bar. The Linux reader takes that for granted once four readings in a row have looked for the text everywhere. Both only do so for a text that the page confirmed before, and for something in front of it that is smaller than half of the page. Until then the whole window counts as doubtful.
 
 On Linux, a text can be gone before it was located. Then the place where it was read has to do. Covering the window each time would hide it whenever a list of suggestions changes. So a text can be missed when a page moves it and removes it right after.
 

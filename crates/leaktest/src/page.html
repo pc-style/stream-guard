@@ -18,6 +18,7 @@
   .editable { width: 460px; padding: 9px 12px; border: 1px solid #aaa49a; background: #fff; }
   .editor { padding: 18px 22px; background: #1f2430; color: #cbccc6; border-radius: 8px; }
   .editor pre { margin: 0; font: 16px/1.6 "DejaVu Sans Mono", Consolas, Menlo, monospace; }
+  .bar { position: fixed; left: 200px; right: 0; top: 0; height: 90px; padding: 28px 40px; background: #2c2b28; color: #fff; }
   .toast { position: fixed; right: 24px; top: 24px; width: 380px; padding: 16px 20px; background: #fff; border: 1px solid #c9c4b8; border-radius: 10px; }
   .toast p { margin: 0; }
   .tip { position: absolute; padding: 7px 12px; background: #2c2b28; color: #fff; border-radius: 6px; font-size: 15px; }
@@ -143,9 +144,10 @@ const SQUARE = 6;
 const ink = document.getElementById('marker').getContext('2d');
 
 function drawMarker(n) {
-  const check = (n * 7 + tab * 13 + 29) % 64;
-  const bits = [[tab, 2], [n, 16], [check, 6]]
-    .flatMap(([value, size]) => Array.from({ length: size }, (_, i) => (value >> (size - 1 - i)) & 1));
+  // The factor gives numbers in a row very different squares. PII Guard fills in what looks the same
+  // in an earlier picture, and that must not be the marker.
+  const value = ((tab * 2 ** 16 + n) * 0x9e3779) % 2 ** 24;
+  const bits = Array.from({ length: 24 }, (_, i) => (value >> (23 - i)) & 1);
   const colours = ['#f0f', '#0f0', '#f0f', '#0f0', ...bits.map(bit => (bit ? '#fff' : '#000'))];
   colours.forEach((colour, i) => {
     ink.fillStyle = colour;
@@ -158,9 +160,8 @@ let last = '';
 
 /** Runs after everything else in a browser frame, so the marker and the report match its picture. */
 function observe() {
-  const found = secrets
-    .map(({ element, letters }) => letters(element).filter(box => inView(element, box)).map(plain))
-    .filter(letters => letters.length);
+  const found = secrets.map(({ element, letters }) =>
+    letters(element).map(box => (inView(element, box) ? plain(box) : null)));
   const now = JSON.stringify(found);
   if (now !== last) {
     last = now;
@@ -295,6 +296,28 @@ const scenes = {
       await glide(distance, 350, easeOut);
       await sleep(350);
     }
+  },
+
+  async 'under a header'() {
+    longPage();
+    stage.append(el('div', { className: 'bar' }, 'The bar of a page that stays in place'));
+    await sleep(800);
+    // The page stops with a secret in view, and then with that one behind the bar.
+    const line = secrets[4].element.parentElement;
+    // Nothing shines through it when it is in front of another one.
+    line.style.background = '#f4f2ec';
+    for (const goal of [400, 30]) {
+      await glide(Math.round(line.getBoundingClientRect().top) - goal, 350, easeOut);
+      await sleep(goal === 30 ? 2500 : 900);
+    }
+    // The line comes out from there and goes back.
+    const slide = y => { line.style.transform = `translateY(${Math.round(y)}px)`; };
+    await animate(250, t => slide(130 * easeOut(t)));
+    await sleep(700);
+    await animate(250, t => slide(130 * (1 - t)));
+    await sleep(700);
+    await glide(-700, 350, easeOut);
+    await sleep(700);
   },
 
   async typing() {
