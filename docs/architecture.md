@@ -42,7 +42,7 @@ The rule about replaced covers needs something to be covered before and after. A
 
 ## Filling in doubtful places
 
-Some covers are where a reading right before or after the frame located a secret. The others are for where one may have been: a path, a column, a whole window. While a page scrolls fast, those would hide most of it. So the engine shows something else there, but only what viewers may see anyway:
+Some covers are where a reading around the frame located a secret. The others are for where one may have been: a path, a column, a whole window. While a page scrolls fast, those would hide most of it. So the engine shows something else there, but only what viewers may see anyway:
 
 1. It looks for each secret whose place isn't sure. While the readings before and after a frame have a secret in the same places, the engine remembers what it looks like there. Later it finds those pixels again, also when readings only say that the secret is somewhere in the window. Then the place where it shows gets a cover too. After five seconds without finding a secret, it forgets it.
 2. It compares the doubtful places with up to three pictures, in cells of 64 by 16 pixels, to find out how far things have moved. The first is a frame captured up to a second and a half later that is still waiting. It counts once a reading started at least 520 ms after it, another one started later than that, and none after those can find that the page had turned round by then. The second is what viewers saw last, and the third is what they saw before anything moved.
@@ -52,7 +52,9 @@ Some covers are where a reading right before or after the frame located a secret
 
 No pixel in a doubtful place comes from the frame itself. A wrong match can show an old part of the page, or put a cover next to the secret, but nothing shows that is covered in the picture it is from.
 
-Parts of several pictures can still add up to a secret that none of them shows. So a place where a reading right before or after the frame located a secret stays covered, also when the secret seems to have gone somewhere else. One case is left: a secret that was in a place only between two readings, when text with one half of it was there before, text with the other half came after, and the engine doesn't find the secret itself.
+Parts of several pictures can still add up to a secret that none of them shows. So every place stays covered where one of the readings from right before the frame up to the first that started at least 520 ms after it located a secret, also when the secret seems to have gone somewhere else. Only a window that keeps its last picture has the covers of that picture instead.
+
+One gap is left. Between two readings, a secret can be in a place that neither of them has. If the engine doesn't find it there, each cell is filled with what looks most like it. So where many lines look alike, such as in a list of long numbers, parts of the secret can be put together from other lines, and more of them over several frames. In a test with random numbers in a made-up font, scrolling with no reading in between, up to 5 of 9 digits showed in one frame.
 
 The engine tries all ways up and down. Sideways it only tries the way that a secret went, so other things that move sideways are often covered or kept.
 

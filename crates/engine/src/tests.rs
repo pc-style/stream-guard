@@ -787,14 +787,14 @@ fn halves_of_two_lines_do_not_add_up_to_a_secret() {
         }
         frame
     };
-    // How many of its letters show. Readings notice only at `noticed` that it has moved.
-    let shown = |left_behind: &[(usize, &str)], noticed: u64| {
+    // How many of its letters show. Readings have it in its place from `noticed` until `gone`.
+    let shown = |left_behind: &[(usize, &str)], noticed: u64, gone: u64| {
         let truth = picture_of(&[left_behind, &[(128, SECRET)]].concat(), 1200);
         let mut pipeline = Pipeline::new(config());
         for frame in [
             picture_of(&[(32, SECRET), (128, "12340000")], 300),
             truth.clone(),
-            picture_of(&[(224, SECRET), (128, "00005678")], 1800),
+            picture_of(&[(224, SECRET), (128, "00005678")], 2100),
         ] {
             let captured = frame.captured;
             pipeline.frame(frame, captured);
@@ -802,7 +802,7 @@ fn halves_of_two_lines_do_not_add_up_to_a_secret() {
         for time in (0..3200).step_by(100) {
             let top = match time {
                 _ if time < noticed => 32.0,
-                _ if time < 1500 => 128.0,
+                _ if time < gone => 128.0,
                 _ => 224.0,
             };
             let secret = Cover {
@@ -840,9 +840,10 @@ fn halves_of_two_lines_do_not_add_up_to_a_secret() {
         (0..SECRET.len()).filter(is_same).count()
     };
     // Something that looks like it is where it was, so its real place looks like an old one.
-    assert!(shown(&[(32, "12345679")], 1200) <= 4);
-    // An app can be late to say that something has moved.
-    assert!(shown(&[], 1400) <= 4);
+    assert!(shown(&[(32, "12345679")], 1200, 1500) <= 4);
+    // An app can be late to say that something has moved, and even later than with its text.
+    assert!(shown(&[], 1400, 1500) <= 4);
+    assert!(shown(&[], 1600, 1800) <= 4);
 }
 
 /// As when the user of the app has it cover everything for a while.

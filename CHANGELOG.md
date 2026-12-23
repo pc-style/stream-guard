@@ -5,7 +5,6 @@ Notable changes are documented here.
 ## 2.0.5
 
 - When you drag a row or a card with a secret, one cover can now move along with the secret. Before, blocks of the page around it were covered too.
-- Less is covered while you drag a window.
 - Covers have fewer corners and jump less while a page scrolls.
 
 ## 2.0.4

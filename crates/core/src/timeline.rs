@@ -203,15 +203,18 @@ impl Timeline {
         Verdict::Checked(without_repeats(covers))
     }
 
-    /// The covers of a checked frame that readings right around it found in their place. The others
-    /// are for where a secret may have been.
+    /// The covers of a checked frame that are where a reading found a secret which may be there in the
+    /// frame. The others are for where one may have been.
     pub fn located(&self, captured: Instant) -> Vec<Cover> {
-        let after = |r: &Entry| r.started >= captured + TEXT_BEHIND;
-        let after = self.readings.iter().position(after);
-        let (Some(before), Some(after)) = (self.first_needed(captured), after) else {
+        let first_from = |time| self.readings.iter().position(|r| r.started >= time);
+        let is_checked = first_from(captured + TEXT_BEHIND).is_some();
+        let Some(before) = self.first_needed(captured).filter(|_| is_checked) else {
             return Vec::new();
         };
-        let near = self.readings.range(before..=after).map(|r| (r, &r.covers));
+        // Places can be later than the text, so a reading after the frame may still have an old one.
+        let settled = first_from(captured + PLACES_BEHIND).unwrap_or(self.readings.len() - 1);
+        let near = self.readings.range(before..=settled);
+        let near = near.map(|r| (r, &r.covers));
         let later = self.readings.range(before + 1..).map(|r| (r, &r.arrivals));
         let located = near.chain(later).flat_map(|(reading, covers)| {
             let covers = covers.iter();
@@ -1708,7 +1711,7 @@ mod tests {
 
     /// The window moves with what is in it.
     #[test]
-    fn only_the_places_right_before_and_after_a_frame_are_located() {
+    fn only_the_places_around_a_frame_are_located() {
         let room = Rect::new(0.0, 0.0, 800.0, 600.0);
         let [a, b, c] = [100.0, 200.0, 300.0].map(|y| [secret(1, 50.0, y)]);
         let whole = [wide_secret(1, 0.0, 400.0, 800.0)];
@@ -1724,10 +1727,12 @@ mod tests {
             let located = timeline.located(zero + ms(at));
             located.iter().map(|c| c.rect).collect()
         };
-        assert_eq!(located(500), [a[0].rect, b[0].rect]);
-        assert_eq!(located(1500), [b[0].rect, c[0].rect]);
+        assert_eq!(located(400), [a[0].rect, b[0].rect]);
+        assert_eq!(located(1400), [b[0].rect, c[0].rect]);
+        // The reading at 1000 can still have an old place.
+        assert_eq!(located(500), [a[0].rect, b[0].rect, c[0].rect]);
         // As wide as the window, so it can be anywhere in there.
-        assert_eq!(located(2500), [c[0].rect]);
+        assert_eq!(located(2400), [c[0].rect]);
         // Everything on the way is covered all the same.
         assert!(hides(
             &rects(&timeline, zero + ms(500)),

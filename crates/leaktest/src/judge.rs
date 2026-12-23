@@ -199,7 +199,8 @@ impl<'a> Judge<'a> {
     /// Whether the output shows other text where picture `i` has a letter of a secret: it shows what
     /// another picture has there, and also what that one has on either side of it. Letters of a secret
     /// are nowhere near in that picture. When picture `i` has the same text on either side, the other
-    /// one may still have the secret, so it says nothing.
+    /// one may still have the secret, so it says nothing. Neither does it when the output also has a part
+    /// of the letter that the other picture doesn't.
     fn is_other_text(&self, output: &[u8], i: usize, letter: Letter) -> bool {
         let [x, y, w, h] = letter;
         let sides = [[x - w, y, w, h], [x + w, y, w, h]];
@@ -214,7 +215,12 @@ impl<'a> Judge<'a> {
             };
             let shows =
                 |picture, areas: &[Letter]| shows_text_of(picture, other, areas, self.width);
+            let is_new = |at, across| {
+                step(other, at, across, self.width) != step(output, at, across, self.width)
+            };
+            let (secret, here) = ((&self.near[&i][..], letter), (output, letter));
             shows(output, &[letter])
+                && outline_where(secret, here, self.width, is_new).same < FEWEST_STEPS
                 && shows(output, &sides)
                 && !shows(&self.near[&i], &sides)
                 && !letters(secrets).any(|(_, letter)| is_near(marker.place(&letter)))
@@ -336,6 +342,17 @@ impl Outline {
 
 /// Compares two pictures of a letter. Each comes with its place.
 fn outline(screen: (&[u8], Letter), output: (&[u8], Letter), width: usize) -> Outline {
+    outline_where(screen, output, width, |_, _| true)
+}
+
+/// The same for only some of the steps. `counts` gets the pixel in the output where one begins, and
+/// whether it goes across.
+fn outline_where(
+    screen: (&[u8], Letter),
+    output: (&[u8], Letter),
+    width: usize,
+    counts: impl Fn(usize, bool) -> bool,
+) -> Outline {
     let height = output.0.len() / 4 / width;
     // A negative start becomes 0 in the conversion.
     let start = |[x, y, ..]: Letter| (x.round() as usize, y.round() as usize);
@@ -344,12 +361,6 @@ fn outline(screen: (&[u8], Letter), output: (&[u8], Letter), width: usize) -> Ou
     let (x1, y1) = (x1.min(width), y1.min(height));
     let from = start(screen.1);
 
-    let step = |(pixels, _): (&[u8], Letter), (x, y): (usize, usize), across: bool| {
-        let here = y * width + x;
-        let next = if across { here + 1 } else { here + width };
-        let (here, next) = (brightness(pixels, here), brightness(pixels, next));
-        (next - here, here)
-    };
     let mut found = Outline::default();
     for y in y0..y1 {
         for x in x0..x1 {
@@ -361,10 +372,11 @@ fn outline(screen: (&[u8], Letter), output: (&[u8], Letter), width: usize) -> Ou
                 if !is_inside((x, y), (x1, y1)) || !is_inside(before, (width, height)) {
                     continue;
                 }
-                let (expected, on_screen) = step(screen, before, across);
-                if expected.abs() >= OUTLINE {
+                let (before, here) = (before.1 * width + before.0, y * width + x);
+                let (expected, on_screen) = step(screen.0, before, across, width);
+                if expected.abs() >= OUTLINE && counts(here, across) {
                     found.steps += 1;
-                    let (shown, in_output) = step(output, (x, y), across);
+                    let (shown, in_output) = step(output.0, here, across, width);
                     found.kept += usize::from(shown * expected.signum() * 4 >= expected.abs());
                     let off = (shown - expected).abs().max((in_output - on_screen).abs());
                     found.alike += usize::from(off <= ALIKE);
@@ -374,6 +386,13 @@ fn outline(screen: (&[u8], Letter), output: (&[u8], Letter), width: usize) -> Ou
         }
     }
     found
+}
+
+/// How much brighter the next pixel is, across or down, and how bright this one is.
+fn step(pixels: &[u8], here: usize, across: bool, width: usize) -> (i32, i32) {
+    let next = here + if across { 1 } else { width };
+    let (here, next) = (brightness(pixels, here), brightness(pixels, next));
+    (next - here, here)
 }
 
 fn brightness(pixels: &[u8], index: usize) -> i32 {
@@ -665,7 +684,10 @@ mod tests {
         assert_eq!(readable(other.clone(), &alone), 1);
         // Part of an unrelated bar in its place doesn't make it that one.
         let unrelated = Picture::page(2, 140).covered(112..114, 34..43, INK);
-        assert_eq!(readable(unrelated, &alone), 1);
+        assert_eq!(readable(unrelated.clone(), &alone), 1);
+        // Neither does the same text next to it.
+        let next_to = |picture: Picture| picture.covered(104..106, 34..46, INK);
+        assert_eq!(readable(next_to(unrelated), &next_to(alone)), 1);
         // The second letter is the secret's, so the first one can be as well.
         let mixed = covered(&other).covered(120..122, 34..46, INK);
         assert_eq!(readable(other, &mixed), 2);

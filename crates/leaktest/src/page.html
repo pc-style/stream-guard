@@ -168,7 +168,7 @@ function plain(element, { left, top, right, bottom }) {
   }
   for (const row of document.querySelectorAll('.row.ghost')) {
     const edges = row.getBoundingClientRect();
-    if (row.contains(element) || right <= edges.left || left > edges.right + 1) continue;
+    if (row.contains(element) || right <= edges.left || left >= edges.right) continue;
     if (top > edges.bottom + 1 || bottom < edges.top - 1) continue;
     if (bottom - edges.bottom > edges.top - top) top = edges.bottom + 1;
     else bottom = edges.top - 1;
