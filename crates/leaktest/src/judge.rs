@@ -5,6 +5,7 @@
 //! unprotected picture of the same moment: a letter is readable when its outline is still there.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashSet},
     time::{Duration, Instant},
 };
@@ -195,29 +196,48 @@ impl<'a> Judge<'a> {
             let other = (*secrets.get(i)?.get(j)?)?;
             Some((at, marker, other))
         });
+        // A part of the window can be past the edge of the display.
+        let is_inside = |[x, y, w, h]: Letter| {
+            x >= 0.0 && y >= 0.0 && x + w <= self.width as f32 && y + h <= height as f32
+        };
         let places = shown.clone().filter_map(|(at, marker, other)| {
             let is_whole = (2..4).all(|i| (other[i] - letter[i]).abs() < 0.1);
-            let [x, y, w, h] = marker.place(&other);
-            // A part of the window can be past the edge of the display.
-            let is_inside =
-                x >= 0.0 && y >= 0.0 && x + w <= self.width as f32 && y + h <= height as f32;
-            (is_whole && is_inside).then_some((at, [x, y, w, h]))
+            let place = marker.place(&other);
+            (is_whole && is_inside(place)).then_some((at, place))
         });
-        let distance = |(at, _): &(usize, Letter)| {
-            let first = self.shots[*at].first;
+        let distance = |at: usize| {
+            let first = self.shots[at].first;
             first.max(captured) - first.min(captured)
         };
-        let Some((at, there)) = places.min_by_key(distance) else {
-            // This is the part of it on one side of an edge, and nothing says which.
-            let is_cut = |(.., other): (_, _, Letter)| (2..4).any(|i| other[i] > letter[i] + 0.1);
-            if shown.clone().any(is_cut) {
-                return Outline::default();
-            }
+        // Of a letter at an edge, only the part on one side counts, and nothing says which.
+        let whole = shown.filter_map(|(at, marker, other)| {
+            let is_cut = (2..4).all(|i| other[i] > letter[i] - 0.1);
+            let place = marker.place(&other);
+            (is_cut && is_inside(place)).then_some((at, place))
+        });
+        let largest =
+            |&(at, [_, _, w, h]): &(usize, Letter)| (Reverse((w * h).round() as u32), distance(at));
+        let Some((at, there)) = places
+            .min_by_key(|&(at, _)| distance(at))
+            .or_else(|| whole.min_by_key(largest))
+        else {
             return outline(here, here, self.width);
         };
         let picture = || self.shots[at].picture.unpack();
         let pixels = self.near.entry(at).or_insert_with(picture);
-        outline((pixels, there), here, self.width)
+        let [x, y, w, h] = there;
+        let rest = [w - here.1[2], h - here.1[3]].map(|rest| rest.max(0.0));
+        let parts = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+            .map(|(right, down)| [x + right * rest[0], y + down * rest[1], w, h]);
+        let parts = parts.map(|part| outline((pixels, part), here, self.width));
+        let left = |o: &Outline| {
+            (
+                o.steps >= FEWEST_STEPS,
+                o.same * 1000 / o.steps.max(1),
+                o.alike,
+            )
+        };
+        parts.into_iter().max_by_key(left).unwrap_or_default()
     }
 }
 
@@ -553,6 +573,27 @@ mod tests {
         let output = Picture::page(3, 180);
         let look = Judge::new(&shots, &layouts, WIDTH).look(start, output.0.as_flattened());
         assert_eq!(look.map(|look| look.readable), Some(2));
+    }
+
+    #[test]
+    fn a_letter_cut_by_an_edge_is_compared_with_either_part_of_it() {
+        let start = Instant::now();
+        let shots = [Shot {
+            first: start,
+            last: start,
+            picture: Packed::new(Picture::page(2, 140).0.as_flattened()),
+        }];
+        // 8 of the 12 rows of each letter show, at the same place.
+        let part = |y| vec![vec![Some([180.0, y, 8.0, 8.0]), Some([188.0, y, 8.0, 8.0])]];
+        let bottom = Picture::page(3, 180).covered(188..210, 34..38, PAPER);
+        let top = Picture::page(3, 180).covered(188..210, 42..46, PAPER);
+        for (y, output) in [(34.0, bottom), (30.0, top)] {
+            let layouts = [((1, 2), letters(140.0)), ((1, 3), part(y))].into();
+            let mut judge = Judge::new(&shots, &layouts, WIDTH);
+            let mut look = |output: &Picture| judge.look(start, output.0.as_flattened()).unwrap();
+            assert_eq!(look(&output).readable, 2);
+            assert_eq!(look(&output.covered(188..210, 30..50, INK)).readable, 0);
+        }
     }
 
     #[test]

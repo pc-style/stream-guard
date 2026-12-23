@@ -56,6 +56,7 @@ impl Outputs {
         Box::new(move |output| {
             // The other side only ends together with the program.
             let _ = sender.send(output);
+            true
         })
     }
 

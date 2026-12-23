@@ -259,20 +259,21 @@ async function glide(distance, ms, ease = t => t) {
   await animate(ms, t => scrollTo(0, Math.round(from + distance * ease(t))));
 }
 
-/** Scrolls a secret under a bar that stays at the top. */
-async function underBar(className) {
+/** Scrolls a secret under a bar that stays at the top, after a rest at each of `stops`. */
+async function underBar(className, ...stops) {
   longPage();
   stage.append(el('div', { className }, 'A bar that stays in place'));
   await sleep(800);
-  // The page stops with a secret in view, and then with that one behind the bar.
   const line = secrets[4].element.parentElement;
   // Nothing shines through it when it is in front of another one.
   line.style.background = '#f4f2ec';
   line.classList.add('movable');
-  for (const goal of [400, 30]) {
+  for (const goal of stops) {
     await glide(Math.round(line.getBoundingClientRect().top) - goal, 350, easeOut);
-    await sleep(goal === 30 ? 2500 : 900);
+    await sleep(900);
   }
+  await glide(Math.round(line.getBoundingClientRect().top) - 30, stops.length ? 350 : 900, easeOut);
+  await sleep(2500);
   // The line moves to the side behind it, goes back, comes out from there and goes back again.
   const slide = (x, y) => { line.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`; };
   await animate(250, t => slide(400 * easeOut(t), 0));
@@ -348,8 +349,9 @@ const scenes = {
     }
   },
 
-  'under a header': () => underBar('bar'),
+  'under a header': () => underBar('bar', 400),
 
+  /** The secret comes into view and goes under the bar in one movement. */
   'under a clear header': () => underBar('bar clear'),
 
   async 'rows trade places'() {
@@ -399,9 +401,11 @@ const scenes = {
   /** While one row is dragged, all of them let the mouse through, and some make room for it. */
   async 'rows make room under a header'() {
     const row = (...parts) => el('div', { className: 'row movable' }, ...parts);
+    // These scroll along, but stay where they are when the rows move.
+    const number = i => el('span', { style: 'position:absolute;left:150px;margin-top:14px' }, `${i + 1}.`);
     const rows = Array.from({ length: 20 }, (_, i) =>
       (i === 5 ? row('Write to ', hidden(SECRET.email2)) : row(`Task ${i + 1} of this week`)));
-    show(title('This week'), ...rows, prose(0), prose(1));
+    show(title('This week'), ...rows.flatMap((row, i) => [number(i), row]), prose(0), prose(1));
     stage.append(el('div', { className: 'bar' }, 'A bar that stays in place'));
     await sleep(1200);
     await glide(Math.round(rows[5].getBoundingClientRect().top) - 12, 350, easeOut);

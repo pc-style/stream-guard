@@ -189,7 +189,10 @@ fn run_engine(
     let mut config = load(want)?;
     let sink = {
         let latest = latest.clone();
-        move |output| lock(&latest).accept(output, Instant::now())
+        move |output| {
+            lock(&latest).accept(output, Instant::now());
+            true
+        }
     };
     let engine = Engine::start(config.clone(), want.display.clone(), Box::new(sink))
         .map_err(why_not_started)?;

@@ -38,7 +38,9 @@ const LAST_CALL: Duration = Duration::from_secs(1);
 /// Receives protected frames on an engine thread.
 ///
 /// A slow sink gets fewer frames. It never delays the checks.
-pub type OutputSink = Box<dyn FnMut(Output) + Send>;
+///
+/// Returns whether viewers may see the picture. If not, no later one is filled with parts of it.
+pub type OutputSink = Box<dyn FnMut(Output) -> bool + Send>;
 
 /// A frame that is safe to show, and why it looks the way it does.
 pub struct Output {
@@ -327,7 +329,9 @@ fn send_outputs(shared: &Arc<Shared>, mut sink: OutputSink) {
     let _stop = StopOnDrop(shared.clone());
     let mut filler = Filler::default();
     while let Some(next) = next_output(shared) {
-        sink(next.paint(&mut filler));
+        if !sink(next.paint(&mut filler)) {
+            filler.forget();
+        }
     }
 }
 

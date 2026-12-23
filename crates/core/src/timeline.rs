@@ -450,6 +450,15 @@ impl Entry {
                 self.arrivals.push(cover.clone());
             }
         }
+        // A bar that a secret can be behind goes along with its window.
+        let then = before.vague.iter().map(|c| (c, dragged(c)));
+        let now = self.vague.iter().map(|c| (c, dragged(c).back()));
+        for (cover, by) in then.chain(now).filter(|(_, by)| !by.is_still()) {
+            self.paths.push(Cover {
+                rect: cover.rect.hull(&by.applied(&cover.rect)),
+                ..cover.clone()
+            });
+        }
         for cover in gone {
             let went_to = scrolls.get(&cover.window).copied();
             let dragged = dragged(cover);
@@ -1697,6 +1706,32 @@ mod tests {
         // It says nothing about where the secret is.
         let located = timeline.located(zero + ms(2500));
         assert!(located.contains(&above) && located.iter().all(|c| c.rect != bar));
+    }
+
+    #[test]
+    fn a_bar_with_a_secret_behind_it_is_dragged_along() {
+        let zero = Instant::now();
+        let mut timeline = Timeline::new();
+        for (at, down) in [(0, 0.0), (1000, 0.0), (2000, 200.0), (3000, 200.0)] {
+            let bar = Rect::new(0.0, 100.0 + down, 800.0, 90.0);
+            timeline.push(CoverSet {
+                started: zero + ms(at),
+                asked: zero + ms(at),
+                finished: zero + ms(at + 10),
+                windows: vec![seen(1, Rect::new(0.0, 100.0 + down, 800.0, 600.0))],
+                covers: vec![secret(1, 50.0, 140.0 + down)],
+                out_of_view: Vec::new(),
+                edited: Vec::new(),
+                moved: Vec::new(),
+                vague: vec![Vague {
+                    window: 1,
+                    area: bar,
+                }],
+            });
+        }
+        let way = Rect::new(0.0, 100.0, 800.0, 290.0);
+        let is_covered = |at| hides(&rects(&timeline, zero + ms(at)), way);
+        assert_eq!([400, 1500, 2700].map(is_covered), [false, true, false]);
     }
 
     #[test]

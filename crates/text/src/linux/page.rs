@@ -35,7 +35,10 @@ use super::{
 };
 use crate::{
     painted::Painted,
-    scrolled::{self, NEXT, Places, can_have_scrolled_under, has_scrolled_under, next_to},
+    scrolled::{
+        self, NEXT, Places, can_have_scrolled_under, closest_to, has_scrolled_under, next_to,
+        that_stayed,
+    },
 };
 
 /// How many points to ask at when something was painted, and how far apart they may be. Each takes
@@ -114,6 +117,8 @@ pub(super) struct Pages {
     starts: [HashMap<(Element, Span), (f64, f64)>; 2],
     /// Where in the window all texts of the latest reading are.
     places: Rc<Places<Element>>,
+    /// Those that stayed in their place since the reading before, when others moved.
+    stayed: Places<Element>,
     /// When one of them moved sideways last, where to, and how far to the right.
     slid: Option<(Instant, Rect, f64)>,
     /// How long this reading took to confirm places.
@@ -215,6 +220,7 @@ impl Pages {
             }
             places.insert(piece.element.clone(), now);
         }
+        self.stayed = that_stayed(&self.places, &places);
         self.places = Rc::new(places);
         self.texts.retain(|_, text| {
             text.looks.retain(|_, look| look.used.elapsed() < FORGET);
@@ -593,6 +599,9 @@ impl Pages {
         }
         // Its place was reported anew each time, so it is only moving.
         if let Some(path) = path {
+            if self.confirming < CONFIRM_WITHIN {
+                self.confirm_moving(bus, window, &inside, &part).await;
+            }
             return Some(rows(&path));
         }
         let over = self.over(bus, window, &inside, &part).await;
@@ -674,14 +683,48 @@ impl Pages {
         let in_window = |area: &Rect| area.moved(-window.frame.x, -window.frame.y);
         let view = in_window(&part.piece.placement.place(&page));
         let next = next_to(element, &in_window(&bar), &view, &then, &places);
+        let mut is_next = false;
         for (next, letter) in next.into_iter().take(NEXT) {
             let letter = letter.moved(window.frame.x, window.frame.y);
             let letter = part.piece.placement.undone(&letter);
-            if self.shows(bus, document, next, middle(&letter)).await {
-                return Some(Over::Bar(area));
+            let Some(shown) = self.shown_at(bus, document, next, middle(&letter)).await else {
+                continue;
+            };
+            if shown == *next || is_inside(bus, shown.clone(), next).await {
+                is_next = true;
+            } else if inside.contains(&shown) {
+                // The page lets the mouse through this one, so perhaps also through the text.
+                return None;
             }
         }
-        None
+        is_next.then_some(Over::Bar(area))
+    }
+
+    /// Asks the page about both ends of a text that moves. It may be behind a bar when it comes to
+    /// rest, and then only this says that Chromium has it in the right place.
+    async fn confirm_moving(
+        &mut self,
+        bus: &Bus,
+        window: &Shown,
+        inside: &[Element],
+        part: &Part<'_>,
+    ) {
+        let (element, Some(document)) = (&part.piece.element, inside.last()) else {
+            return;
+        };
+        for side in 0..2 {
+            // Again for the second one, because it moves meanwhile.
+            let Some(ends) = part.ends(bus, inside).await else {
+                return;
+            };
+            if !self.shows(bus, document, element, ends[side]).await {
+                return;
+            }
+        }
+        if let Some(text) = self.texts.get_mut(element) {
+            text.is_confirmed = true;
+        }
+        self.note_moving(bus, window, part.piece).await;
     }
 
     /// Notes where all texts are when this reading has one where the page confirmed it.
@@ -689,6 +732,33 @@ impl Pages {
         let text = self.texts.get_mut(element);
         if let Some(text) = text.filter(|text| text.is_confirmed) {
             text.found = Some(self.places.clone());
+        }
+    }
+
+    /// The same while the page moves.
+    async fn note_moving(&mut self, bus: &Bus, window: &Shown, piece: &Piece) {
+        let place = async |element: &Element| {
+            let frame = app::extents(bus, element, false).await.ok()?;
+            let frame = piece.placement.place(&frame).intersection(&window.frame)?;
+            Some(frame.moved(-window.frame.x, -window.frame.y))
+        };
+        if self.stayed.is_empty() {
+            return;
+        }
+        let others = closest_to(&piece.element, &self.places);
+        let before = place(&piece.element).await;
+        let found = join_all(others.iter().map(&place)).await;
+        let own = place(&piece.element).await;
+        // It has moved on meanwhile, and nobody knows which of the others did.
+        let Some(own) = own.filter(|_| own == before) else {
+            return;
+        };
+        let mut places = self.stayed.clone();
+        let found = others.into_iter().zip(found);
+        places.extend(found.filter_map(|(other, place)| Some((other, place?))));
+        places.insert(piece.element.clone(), own);
+        if let Some(text) = self.texts.get_mut(&piece.element) {
+            text.found = Some(Rc::new(places));
         }
     }
 
@@ -733,6 +803,8 @@ impl Pages {
             }
             if is_where_read(bus, window, piece).await {
                 self.note_found(&piece.element);
+            } else {
+                self.note_moving(bus, window, piece).await;
             }
             return true;
         }

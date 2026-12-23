@@ -44,9 +44,9 @@ pub(crate) fn has_scrolled_under<T: Eq + Hash>(
 }
 
 /// The texts that scrolled along with `text` and show next to `bar` in `page`, the closest first,
-/// each with the place of its first letter. When the
-/// page has all of them let the mouse through, as while one of them is dragged, it can move `text`
-/// out of there and nothing it says would show that.
+/// each with the place of its first letter. When the page has one of them let the mouse through, as
+/// while a row of a list is dragged, it can move `text` out of there and nothing it says would show
+/// that.
 pub(crate) fn next_to<'a, T: Eq + Hash>(
     text: &T,
     bar: &Rect,
@@ -60,8 +60,7 @@ pub(crate) fn next_to<'a, T: Eq + Hash>(
     let shown = that_moved(by, then, now)
         .filter(|(_, place)| page.holds(place) && place.intersection(bar).is_none());
     let mut shown: Vec<(&T, Rect)> = shown.map(|(of, place)| (of, *place)).collect();
-    let far = |place: &Rect| (place.x - own.x).abs() + (place.y - own.y).abs();
-    shown.sort_by(|(_, a), (_, b)| far(a).total_cmp(&far(b)));
+    shown.sort_by(|(_, a), (_, b)| gap(a, own).total_cmp(&gap(b, own)));
     /// Letters are hardly smaller, and rows hardly lower.
     const LETTER: (f64, f64) = (6.0, 20.0);
     let first_letter = |place: Rect| Rect {
@@ -71,6 +70,43 @@ pub(crate) fn next_to<'a, T: Eq + Hash>(
     };
     let shown = shown.into_iter();
     shown.map(|(of, place)| (of, first_letter(place))).collect()
+}
+
+/// How far apart two places are, across and down. The rows of a list are closer to each other than to
+/// the numbers beside them.
+fn gap(a: &Rect, b: &Rect) -> f64 {
+    let across = a.x.max(b.x) - a.right().min(b.right());
+    let down = a.y.max(b.y) - a.bottom().min(b.bottom());
+    across.max(0.0) + down.max(0.0)
+}
+
+/// The texts closest to another one. While a page moves, a reading has every text where it was at
+/// another moment, so these have to be looked up again together with that one.
+pub(crate) fn closest_to<T: Clone + Eq + Hash>(text: &T, places: &Places<T>) -> Vec<T> {
+    /// Enough to reach further than a bar is high.
+    const MOST: usize = 32;
+    let Some(own) = places.get(text) else {
+        return Vec::new();
+    };
+    let mut others: Vec<_> = places.iter().filter(|(of, _)| *of != text).collect();
+    others.sort_by(|(_, a), (_, b)| gap(a, own).total_cmp(&gap(b, own)));
+    others
+        .into_iter()
+        .take(MOST)
+        .map(|(of, _)| of.clone())
+        .collect()
+}
+
+/// The texts that stayed where they were between two readings while the page moved others.
+pub(crate) fn that_stayed<T: Clone + Eq + Hash>(then: &Places<T>, now: &Places<T>) -> Places<T> {
+    let stayed = that_moved((0.0, 0.0), then, now);
+    let stayed: Places<T> = stayed.map(|(of, place)| (of.clone(), *place)).collect();
+    let known = now.keys().filter(|of| then.contains_key(of)).count();
+    if stayed.len() < known {
+        stayed
+    } else {
+        Places::new()
+    }
 }
 
 /// Where all of a text of this size can be when the page shows it at a point. The page may have moved
@@ -174,6 +210,38 @@ mod tests {
         assert_eq!(next(&after), ["line 4", "line 5"]);
         after.insert("line 4", Rect::new(20.0, 64.0, 300.0, 16.0));
         assert_eq!(next(&after), ["line 5"]);
+    }
+
+    /// Rows can be dragged while the numbers beside them stay, so the rows count first.
+    #[test]
+    fn rows_are_closer_than_what_is_beside_them() {
+        let page = |scroll: f64| {
+            let mut page = page(scroll);
+            page.insert("4.", Rect::new(-10.0, 150.0 - scroll, 12.0, 16.0));
+            page
+        };
+        let next = |own: &'static str, scroll| {
+            let (then, now) = (page(0.0), page(scroll));
+            let next = next_to(
+                &own,
+                &BAR,
+                &Rect::new(-20.0, 0.0, 620.0, 400.0),
+                &then,
+                &now,
+            );
+            Vec::from_iter(next.into_iter().map(|(text, _)| *text))
+        };
+        assert_eq!(next("secret", 105.0), ["line 4", "4.", "line 5"]);
+        // Lines 2 and 4 are just as close.
+        assert_eq!(closest_to(&"secret", &page(0.0))[2], "beside it");
+    }
+
+    #[test]
+    fn what_stays_while_the_page_scrolls_is_known() {
+        let stayed = that_stayed(&page(0.0), &page(30.0));
+        assert_eq!(Vec::from_iter(stayed.keys()), [&"title"]);
+        // Nothing says what would stay.
+        assert!(that_stayed(&page(30.0), &page(30.0)).is_empty());
     }
 
     #[test]

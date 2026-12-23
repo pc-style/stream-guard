@@ -131,6 +131,7 @@ impl Rig {
         let (sender, outputs) = mpsc::channel();
         let sink = move |output| {
             let _ = sender.send(output);
+            true
         };
         Self {
             outputs,
@@ -763,6 +764,33 @@ fn a_later_frame_fills_doubtful_places_only_when_it_is_close() {
     assert!(!is_filled(2010));
 }
 
+/// As when the user of the app has it cover everything for a while.
+#[test]
+fn nothing_is_filled_with_a_picture_that_was_kept_back() {
+    let is_filled = |may_see: bool| {
+        let (sender, outputs) = mpsc::channel();
+        let sink = move |output| {
+            let _ = sender.send(output);
+            may_see
+        };
+        let rig = Rig {
+            outputs,
+            ..Rig::with_sink(config(), Box::new(sink))
+        };
+        let rig = rig.begin();
+        rig.read(100..200, HARMLESS);
+        rig.read(1000..1100, HARMLESS);
+        rig.read(2000..2100, SECRET);
+        assert!(shows(&rig.frame(350).frame, BELOW_SECRET));
+        // The secret can have come from anywhere below.
+        let output = rig.frame(1500);
+        assert!(!shows(&output.frame, ON_SECRET));
+        shows(&output.frame, BELOW_SECRET)
+    };
+    assert!(is_filled(true));
+    assert!(!is_filled(false));
+}
+
 #[test]
 fn a_changed_display_needs_new_readings() {
     let rig = Rig::new(config()).begin();
@@ -793,6 +821,7 @@ fn a_slow_sink_gets_the_newest_frame_and_delays_no_reading() {
     let sink = move |output| {
         let _ = sender.send(output);
         let _ = paused.recv();
+        true
     };
     let rig = Rig {
         outputs,
@@ -854,6 +883,7 @@ fn dropping_waits_for_the_last_call_to_the_sink() {
         let _ = sender.send(());
         thread::sleep(Duration::from_millis(200));
         finished.fetch_add(1, SeqCst);
+        true
     };
     let mut rig = Rig::with_sink(config(), Box::new(sink));
     rig.send_frame(rig.at(0));
@@ -876,6 +906,7 @@ fn can_be_dropped_inside_the_sink() {
     let sink = move |_| {
         drop(in_sink.lock().unwrap().take());
         let _ = sender.send(());
+        true
     };
     let mut rig = Rig::with_sink(config(), Box::new(sink));
     *owner.lock().unwrap() = rig.engine.take();
@@ -897,6 +928,7 @@ fn can_be_dropped_while_the_sink_waits_for_the_dropping_thread() {
     let sink = move |_| {
         let _ = sender.send(());
         drop(in_sink.lock());
+        true
     };
     let mut rig = Rig::with_sink(config(), Box::new(sink));
     let held = lock.lock().unwrap();
@@ -918,7 +950,7 @@ fn does_not_start_without_a_reader() {
         None,
         Box::new(|| Err(ReadError::PermissionNeeded)),
         Box::new(|_, _| unreachable!("captures without a reader")),
-        Box::new(|_| {}),
+        Box::new(|_| true),
     );
     assert_eq!(
         engine.err(),
