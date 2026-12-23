@@ -303,12 +303,12 @@ impl Shared {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Called with every frame, on a thread of the engine.
-    fn show(&self, run: u64, shrinker: &mut Shrinker, mut output: Output) {
+    /// Called with every frame, on a thread of the engine. Returns whether the user may see it.
+    fn show(&self, run: u64, shrinker: &mut Shrinker, mut output: Output) -> bool {
         let (hidden, wanted, own_window) = {
             let live = self.lock();
             if live.run != run {
-                return;
+                return false;
             }
             let hidden = live.hides(output.frame.captured);
             (hidden, live.wanted, live.own_window)
@@ -325,7 +325,7 @@ impl Shared {
         let mut live = self.lock();
         // The user may have stopped or covered everything since. The next frame knows.
         if live.run != run || live.hides(frame.captured) && !hidden {
-            return;
+            return false;
         }
         let is_filler = matches!(output.state, State::Starting { .. });
         if let Some((_, recording)) = &mut live.recording {
@@ -340,7 +340,7 @@ impl Shared {
             State::Covered(why) => Status::Covered(why),
             State::Stopped(reason) => {
                 self.end(live, reason.to_string());
-                return;
+                return false;
             }
         };
         let is_checked = matches!(
@@ -362,6 +362,7 @@ impl Shared {
             drop(live);
             self.ctx.request_repaint();
         }
+        !hidden
     }
 
     /// Protection has ended by itself.
@@ -403,9 +404,9 @@ struct Sink {
 }
 
 impl Sink {
-    fn show(&mut self, output: Output) {
+    fn show(&mut self, output: Output) -> bool {
         self.used = true;
-        self.shared.show(self.run, &mut self.shrinker, output);
+        self.shared.show(self.run, &mut self.shrinker, output)
     }
 }
 

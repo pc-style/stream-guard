@@ -76,6 +76,7 @@ pub fn run(config: Config, display: Option<String>, record: Option<&Path>) -> Ou
             // hold up the protection.
             let _ = sender.try_send(output);
         }
+        true
     };
     let engine = Engine::start(config, display, Box::new(sink)).map_err(|e| match e {
         StartError::Capture(CaptureError::PermissionNeeded)

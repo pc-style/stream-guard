@@ -19,7 +19,7 @@ use objc2_core_graphics::{kCGDockWindowLevel, kCGStatusWindowLevel};
 use objc2_foundation::{NSURL, ns_string};
 use pii_guard_core::{
     Content, Moved, ReadError, ReadRequest, Reading, Rect, Run, RunId, TextReader, Unreadable,
-    WindowReading,
+    Vague, WindowReading,
 };
 
 #[path = "macos/app.rs"]
@@ -153,6 +153,7 @@ struct Shown {
     /// Whether something in it isn't where its app says. Then nothing else in it is believed.
     lost: bool,
     moved: Vec<Moved>,
+    vague: Vec<Vague>,
 }
 
 struct Watched {
@@ -213,7 +214,10 @@ impl TextReader for Reader {
                 answer.content
             });
             let content = match content {
-                Ok(pieces) => Content::Text(self.runs(pieces, &elements)),
+                Ok(pieces) => {
+                    self.checks.note_places(window.id, &pieces);
+                    Content::Text(self.runs(pieces, &elements))
+                }
                 Err(reason) => Content::Unreadable(reason),
             };
             readings.push(WindowReading {
@@ -235,6 +239,7 @@ impl TextReader for Reader {
                 floating_own: window.floating_own,
                 lost: false,
                 moved: Vec::new(),
+                vague: Vec::new(),
             });
         }
         Ok(Reading {
@@ -251,7 +256,9 @@ impl TextReader for Reader {
             call: LOCATE.1,
         };
         let window = self.shown.get_mut(*window)?;
-        if window.lost {
+        let was_lost = window.lost;
+        // The page can move the others as well while one of them is missing.
+        if was_lost && !self.checks.knows(&piece.element) {
             return Some(vec![window.frame]);
         }
         // What is behind the windows of its own app isn't even read.
@@ -287,6 +294,9 @@ impl TextReader for Reader {
                     Err(lost) => check = lost,
                 }
             }
+            if was_lost {
+                return Some(vec![window.frame]);
+            }
             if check == Check::Lost {
                 window.lost = true;
                 if let Some(watched) = self.apps.get_mut(&window.pid) {
@@ -294,8 +304,12 @@ impl TextReader for Reader {
                 }
                 return Some(vec![window.frame]);
             }
+            let id = window.id.into();
+            let areas = self.checks.can_be_in(&piece.element).iter();
+            window
+                .vague
+                .extend(areas.map(|&area| Vague { window: id, area }));
             if let Some(from) = from {
-                let id = window.id.into();
                 let moved = now.trail.iter().map(|&(to, in_view)| Moved {
                     window: id,
                     from,
@@ -320,6 +334,11 @@ impl TextReader for Reader {
     fn moved(&self) -> Vec<Moved> {
         let windows = self.shown.iter();
         windows.flat_map(|window| &window.moved).copied().collect()
+    }
+
+    fn vague(&self) -> Vec<Vague> {
+        let windows = self.shown.iter();
+        windows.flat_map(|window| &window.vague).copied().collect()
     }
 }
 

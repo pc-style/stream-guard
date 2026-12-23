@@ -3,13 +3,14 @@
 //! Nothing here waits, starts threads or asks for the time.
 
 use std::{
+    collections::VecDeque,
     mem,
     time::{Duration, Instant},
 };
 
 use pii_guard_core::{
-    Config, Cover, CoverReason, CoverSet, DelayBuffer, Frame, OnSecret, ReadError, ReadRequest,
-    Rect, SeenWindow, Timeline, Verdict, paint_all, paint_covers,
+    Config, Cover, CoverReason, CoverSet, DelayBuffer, Filler, Frame, HeldFrame, OnSecret,
+    ReadError, ReadRequest, Rect, SeenWindow, Timeline, Verdict, paint_all, paint_covers,
 };
 
 use crate::{CaptureError, Display, Output, State, Why, reading::longest_pause};
@@ -32,6 +33,10 @@ pub(crate) const EXPOSURE: Duration = Duration::from_millis(50);
 
 /// More painted parts than this count as one large one.
 const MOST_PARTS: usize = 500;
+
+/// How much earlier than its own delay allows a frame may help to fill another one. A secret that is
+/// being typed there has that much less time to be recognised.
+const AHEAD: Duration = Duration::from_millis(1500);
 
 /// How long after its delay a frame may still be waiting for the sink and be checked.
 const LATEST_RELEASE: Duration = Duration::from_secs(1);
@@ -64,6 +69,8 @@ pub(crate) struct Pipeline {
     painted: Vec<Rect>,
     /// The time that viewers are at.
     shown: Option<Instant>,
+    /// Later frames that may help to fill this one, and how much of them is covered.
+    looked_at: VecDeque<(Instant, f64)>,
 
     timeline: Timeline,
     read_error: Option<ReadError>,
@@ -89,6 +96,7 @@ impl Pipeline {
             newest_frame: None,
             painted: Vec::new(),
             shown: None,
+            looked_at: VecDeque::new(),
             timeline: Timeline::new(),
             read_error: None,
             last_reading: None,
@@ -209,7 +217,7 @@ impl Pipeline {
     }
 
     /// The next output, if there is one at `now`.
-    pub(crate) fn next(&mut self, now: Instant) -> Option<Output> {
+    pub(crate) fn next(&mut self, now: Instant) -> Option<Next> {
         if self.stopping {
             return None;
         }
@@ -219,10 +227,22 @@ impl Pipeline {
         }
         self.release(now);
         if let Some(frame) = self.ready.take() {
-            self.filling = false;
+            let starts = mem::take(&mut self.filling);
             self.shown = Some(frame.captured);
-            let (state, windows) = self.judge(frame.captured);
-            return Some(paint(frame, state, windows));
+            let (mut state, windows) = self.judge(frame.captured);
+            let mut doubtful = Vec::new();
+            if let State::Protected { covers } = &mut state {
+                (*covers, doubtful) = self.sort(frame.captured, mem::take(covers));
+            }
+            let ahead = (!doubtful.is_empty()).then(|| self.look_ahead(frame.captured));
+            return Some(Next {
+                starts,
+                frame,
+                state,
+                windows,
+                doubtful,
+                ahead: ahead.flatten(),
+            });
         }
         if self.filling && self.placeholder_due {
             self.placeholder_due = false;
@@ -274,6 +294,49 @@ impl Pipeline {
         }
     }
 
+    /// The covers of a checked frame that are in the place of a secret, and those that are only
+    /// where one may have been.
+    fn sort(&self, captured: Instant, covers: Vec<Cover>) -> (Vec<Cover>, Vec<Cover>) {
+        let mut located = self.timeline.located(captured);
+        let later = self.timeline.located(captured + EXPOSURE).into_iter();
+        let new = later.filter(|cover| !located.contains(cover));
+        located.extend(new.collect::<Vec<_>>());
+        let is_located = |cover: &Cover| {
+            let mut same = located.iter().filter(|other| other.key == cover.key);
+            same.any(|other| other.rect.holds(&cover.rect))
+        };
+        let doubtful = covers.into_iter().filter(|cover| !is_located(cover));
+        let doubtful = doubtful.collect();
+        (located, doubtful)
+    }
+
+    /// Finds the later frame that shows the most, and its covers. Only frames count in which the
+    /// place of everything is known by now. A secret can still turn up of which the beginning shows
+    /// there already.
+    fn look_ahead(&mut self, captured: Instant) -> Option<(HeldFrame, Vec<Cover>)> {
+        let last = self.looked_at.back().map_or(captured, |(time, _)| *time);
+        let latest = captured + AHEAD;
+        let new = self.buffer.times();
+        let new = new.filter(|&time| time > last && time <= latest);
+        let new: Vec<Instant> = new
+            .filter(|&time| self.timeline.is_settled(time + EXPOSURE))
+            .collect();
+        for time in new {
+            let covered = match self.verdict(time) {
+                Verdict::Checked(covers) => covers.iter().map(|c| c.rect.w * c.rect.h).sum(),
+                Verdict::Unchecked => f64::INFINITY,
+            };
+            self.looked_at.push_back((time, covered));
+        }
+        self.looked_at.retain(|(time, _)| *time > captured);
+        let near = self.looked_at.iter().filter(|(time, _)| *time <= latest);
+        let &(time, _) = near.min_by(|a, b| a.1.total_cmp(&b.1))?;
+        match self.verdict(time) {
+            Verdict::Checked(covers) => Some((self.buffer.peek(time)?, covers)),
+            Verdict::Unchecked => None,
+        }
+    }
+
     /// What to cover in a frame, whenever during its exposure it was copied.
     fn verdict(&self, captured: Instant) -> Verdict {
         let first = self.timeline.verdict(captured);
@@ -316,18 +379,20 @@ impl Pipeline {
 
     fn forget_readings(&mut self) {
         self.timeline.clear();
+        self.looked_at.clear();
         self.last_reading = None;
     }
 
     /// A covered picture that was never captured, for when there is no frame to show.
-    fn placeholder(&mut self, state: State, now: Instant) -> Output {
+    fn placeholder(&mut self, state: State, now: Instant) -> Next {
         let time = now.checked_sub(self.delay()).unwrap_or(now);
         // A longer delay must not turn back the time of a recording.
         let captured = self.shown.map_or(time, |shown| shown.max(time));
         self.shown = Some(captured);
         let (width, height) = self.size;
-        paint(
-            Frame {
+        Next {
+            starts: true,
+            frame: Frame {
                 captured,
                 width,
                 height,
@@ -335,21 +400,57 @@ impl Pipeline {
                 pixels: vec![0; width as usize * height as usize * 4],
             },
             state,
-            Vec::new(),
-        )
+            windows: Vec::new(),
+            doubtful: Vec::new(),
+            ahead: None,
+        }
     }
 }
 
-/// The only place that makes an output, so nothing leaves unpainted.
-fn paint(mut frame: Frame, state: State, windows: Vec<SeenWindow>) -> Output {
-    match &state {
-        State::Protected { covers } => paint_covers(&mut frame, covers),
-        State::Starting { .. } | State::Covered(_) | State::Stopped(_) => paint_all(&mut frame),
-    }
-    Output {
-        frame,
-        state,
-        windows,
+/// The next output before it is painted. Painting takes a while, so that happens without holding up
+/// capture.
+pub(crate) struct Next {
+    /// Whether nothing before this was checked with the same settings.
+    starts: bool,
+    frame: Frame,
+    state: State,
+    windows: Vec<SeenWindow>,
+    /// Places that have to be covered unless the filler finds out what is there.
+    doubtful: Vec<Cover>,
+    /// A later frame and its covers, for the filler.
+    ahead: Option<(HeldFrame, Vec<Cover>)>,
+}
+
+impl Next {
+    /// The only place that makes an output, so nothing leaves unpainted.
+    pub(crate) fn paint(self, filler: &mut Filler) -> Output {
+        let Self {
+            starts,
+            mut frame,
+            mut state,
+            windows,
+            doubtful,
+            ahead,
+        } = self;
+        if starts {
+            filler.forget();
+        }
+        match &mut state {
+            State::Protected { covers } => {
+                *covers = filler.fill(&mut frame, mem::take(covers), doubtful, ahead, &windows);
+                paint_covers(&mut frame, covers);
+                filler.show(&frame, covers);
+            }
+            State::Starting { .. } | State::Covered(_) | State::Stopped(_) => {
+                paint_all(&mut frame);
+                filler.forget();
+            }
+        }
+        Output {
+            frame,
+            state,
+            windows,
+        }
     }
 }
 

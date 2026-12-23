@@ -77,7 +77,7 @@ pub fn paint_all(frame: &mut Frame) {
 }
 
 /// Whether there is exactly one pixel of data for each pixel of the frame.
-fn is_whole(frame: &Frame) -> bool {
+pub(crate) fn is_whole(frame: &Frame) -> bool {
     let size = (frame.width as usize).checked_mul(frame.height as usize);
     size.and_then(|n| n.checked_mul(4)) == Some(frame.pixels.len())
 }
@@ -96,8 +96,25 @@ fn fill(frame: &mut Frame, columns: Range<usize>, rows: Range<usize>) {
     }
 }
 
+/// The place for which exactly these columns and rows are painted. Fewer than five get more.
+pub(crate) fn covered_by_paint(columns: Range<usize>, rows: Range<usize>, frame: &Frame) -> Rect {
+    let along = |pixels: Range<usize>, origin: f64, size: f64, count: u32| {
+        let scale = size / f64::from(count);
+        let (from, to) = (pixels.start as f64 + BLEED, pixels.end as f64 - BLEED);
+        // Not to the edge of a pixel, where rounding could add another one.
+        let (from, to) = (from + 0.1, to - 0.1);
+        let middle = (from + to) / 2.0;
+        let (from, to) = (from.min(middle - 0.1), to.max(middle + 0.1));
+        (origin + from * scale, (to - from) * scale)
+    };
+    let desktop = &frame.desktop;
+    let (x, w) = along(columns, desktop.x, desktop.w, frame.width);
+    let (y, h) = along(rows, desktop.y, desktop.h, frame.height);
+    Rect::new(x, y, w, h)
+}
+
 /// The columns and rows to paint for `rect`. `None` when its position is unknown.
-fn pixels_under(rect: &Rect, frame: &Frame) -> Option<(Range<usize>, Range<usize>)> {
+pub(crate) fn pixels_under(rect: &Rect, frame: &Frame) -> Option<(Range<usize>, Range<usize>)> {
     if !rect.is_usable() {
         return None;
     }

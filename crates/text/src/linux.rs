@@ -10,7 +10,7 @@ use std::{
 
 use futures_util::future::join_all;
 use pii_guard_core::{
-    Content, ReadError, ReadRequest, Reading, Rect, Run, RunId, TextReader, Unreadable,
+    Content, ReadError, ReadRequest, Reading, Rect, Run, RunId, TextReader, Unreadable, Vague,
     WindowReading,
 };
 use x11rb::protocol::xproto::Window as WindowId;
@@ -218,6 +218,15 @@ impl TextReader for Reader {
             return Some(page::rows(&window.frame));
         }
         places
+    }
+
+    fn vague(&self) -> Vec<Vague> {
+        let pages = self.pages.iter();
+        let vague = pages.flat_map(|(&id, pages)| {
+            let window = id.into();
+            pages.vague.iter().map(move |&area| Vague { window, area })
+        });
+        vague.collect()
     }
 }
 

@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use crate::{Kind, Moved, Rect, Unreadable};
+use crate::{Kind, Moved, Rect, Unreadable, Vague};
 
 /// A part of the desktop that viewers must not see.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +43,8 @@ pub struct CoverSet {
     pub edited: Vec<Cover>,
     /// What moved while the secrets of this reading were located.
     pub moved: Vec<Moved>,
+    /// Where some of them can be apart from their places.
+    pub vague: Vec<Vague>,
 }
 
 /// A window that was open when a frame was checked.

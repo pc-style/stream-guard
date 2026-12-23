@@ -83,6 +83,8 @@ struct Entry {
     windows: Vec<SeenWindow>,
     covers: Vec<Cover>,
     out_of_view: Vec<Cover>,
+    /// Where the secrets of some of the covers can be as well.
+    vague: Vec<Cover>,
     moved: Vec<Moved>,
     /// How far each cover moved since the reading before. Zero when that is only a guess.
     shifts: Vec<Shift>,
@@ -105,7 +107,20 @@ impl Timeline {
     /// Adds a reading. Readings arrive in the order they started.
     pub fn push(&mut self, set: CoverSet) {
         let covers = without_repeats(set.covers);
+        let vague = set.vague.iter().filter_map(|vague| {
+            let is_there = |c: &&Cover| {
+                c.window == vague.window
+                    && !is_window(c)
+                    && c.rect.intersection(&vague.area).is_some()
+            };
+            let secret = covers.iter().find(is_there)?;
+            Some(Cover {
+                rect: vague.area,
+                ..secret.clone()
+            })
+        });
         let mut entry = Entry {
+            vague: vague.collect(),
             started: set.started,
             asked: set.asked,
             finished: set.finished,
@@ -172,6 +187,9 @@ impl Timeline {
             let whole = |cover| self.whole_window(cover, &reading.windows, before..=after);
             covers.extend(reading.unsure.iter().flat_map(whole));
         }
+        // A secret can move in there without any reading knowing.
+        let vague = self.readings.range(before..=last).flat_map(|r| &r.vague);
+        covers.extend(vague.cloned());
         for (i, reading) in self.readings.iter().enumerate().skip(before + 1) {
             if i <= after {
                 covers.extend_from_slice(&reading.paths);
@@ -183,6 +201,47 @@ impl Timeline {
             }
         }
         Verdict::Checked(without_repeats(covers))
+    }
+
+    /// The covers of a checked frame that readings right around it found in their place. The others
+    /// are for where a secret may have been.
+    pub fn located(&self, captured: Instant) -> Vec<Cover> {
+        let after = |r: &Entry| r.started >= captured + TEXT_BEHIND;
+        let after = self.readings.iter().position(after);
+        let (Some(before), Some(after)) = (self.first_needed(captured), after) else {
+            return Vec::new();
+        };
+        let near = self.readings.range(before..=after).map(|r| (r, &r.covers));
+        let later = self.readings.range(before + 1..).map(|r| (r, &r.arrivals));
+        let located = near.chain(later).flat_map(|(reading, covers)| {
+            // As wide as the window means that the app doesn't know where in there it is.
+            let is_place = |c: &&Cover| {
+                let window = frame_of(&reading.windows, c.window);
+                !is_window(c) && window.is_none_or(|window| c.rect.w < window.w)
+            };
+            covers.iter().filter(is_place)
+        });
+        without_repeats(located.cloned().collect())
+    }
+
+    /// Whether a reading has begun so long after a frame captured at `captured` that it knows all
+    /// places in it, and no later one can still find that a window had turned round by then.
+    pub fn is_settled(&self, captured: Instant) -> bool {
+        let is_late = |r: &&Entry| r.started >= captured + PLACES_BEHIND;
+        let (Some(settled), Some(last)) =
+            (self.readings.iter().find(is_late), self.readings.back())
+        else {
+            return false;
+        };
+        // The next reading can begin at the same time as the last one, when both use the same older
+        // answer of an app.
+        let mut tracks = self.tracks.values();
+        last.started > settled.started
+            && tracks.all(|track| {
+                track
+                    .may_have_turned()
+                    .is_none_or(|since| settled.started < since)
+            })
     }
 
     /// The windows that were open at `captured`, front to back, from the reading closest to it.
@@ -391,6 +450,24 @@ impl Entry {
                 self.arrivals.push(cover.clone());
             }
         }
+        // A bar that a secret can be behind goes along with its window. When that gets another
+        // size, nothing says where the bar went.
+        for cover in before.vague.iter().chain(&self.vague) {
+            let frames = [&before.windows, &self.windows].map(|w| frame_of(w, cover.window));
+            let is_resized =
+                |(from, to): (Rect, Rect)| (from.w - to.w).abs().max((from.h - to.h).abs()) > 1.0;
+            if frames[0].zip(frames[1]).is_some_and(is_resized) {
+                self.unsure.push(cover.clone());
+            }
+        }
+        let then = before.vague.iter().map(|c| (c, dragged(c)));
+        let now = self.vague.iter().map(|c| (c, dragged(c).back()));
+        for (cover, by) in then.chain(now).filter(|(_, by)| !by.is_still()) {
+            self.paths.push(Cover {
+                rect: cover.rect.hull(&by.applied(&cover.rect)),
+                ..cover.clone()
+            });
+        }
         for cover in gone {
             let went_to = scrolls.get(&cover.window).copied();
             let dragged = dragged(cover);
@@ -547,6 +624,21 @@ impl Track {
         }
     }
 
+    /// Whether they were in one place for longer than places are late.
+    fn has_rested(&self) -> bool {
+        self.followed - self.seen > PLACES_BEHIND
+    }
+
+    /// The start of the first reading whose paths [`Self::follow`] may still find too short.
+    fn may_have_turned(&self) -> Option<Instant> {
+        let since = if self.motion.is_some() {
+            self.seen
+        } else {
+            self.followed
+        };
+        (!self.has_rested()).then_some(since)
+    }
+
     /// Goes on to `new`, from a reading that ended at `finished`.
     fn follow(&mut self, mut new: Track, finished: Instant) -> Option<Turn> {
         let steps = pair(&self.covers, &new.covers);
@@ -565,8 +657,7 @@ impl Track {
             return None;
         }
 
-        // In one place for longer than places are late, so it had come to rest.
-        let rested = self.followed - self.seen > PLACES_BEHIND;
+        let rested = self.has_rested();
         let last = self.motion.filter(|_| !rested);
         let (unseen, seen, asked) = match last {
             Some(_) => (self.unseen, self.seen, self.seen_asked),
@@ -613,14 +704,16 @@ struct Motion {
 
 impl Motion {
     /// How much further than the place between them something can have gone when `last` turned
-    /// into this motion. Zero along each axis on which it didn't turn round.
+    /// into this motion. Zero along each axis on which it didn't turn round. When it goes on along one
+    /// axis and stops along the other, nothing says whether it turned there, so that counts as well.
     ///
     /// At a steady speed `v`, going `o` past the turn and back while covering a distance `d` in a
     /// time `t` means `v * t = d + 2 * o`. The turn can lie in either of the two motions.
     fn past_turn(&self, last: &Motion) -> Shift {
         let along = |axis: fn(&Shift) -> f64| {
             let (from, to) = (axis(&last.shift), axis(&self.shift));
-            if from.abs() <= 1.0 || to.abs() <= 1.0 || from * to > 0.0 {
+            // What is where it was before can have turned round halfway.
+            if from.abs() <= 1.0 || to.abs() > 1.0 && from * to > 0.0 {
                 return 0.0;
             }
             let speeds = [&self.speed, &last.speed, &last.speed_before].map(axis);
@@ -995,8 +1088,10 @@ fn without_repeats(mut covers: Vec<Cover>) -> Vec<Cover> {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use super::*;
-    use crate::{Kind, Unreadable};
+    use crate::{Kind, Unreadable, Vague};
 
     fn ms(ms: u64) -> Duration {
         Duration::from_millis(ms)
@@ -1023,6 +1118,7 @@ mod tests {
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
                 moved: Vec::new(),
+                vague: Vec::new(),
             });
         }
         timeline
@@ -1138,6 +1234,7 @@ mod tests {
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
                 moved: Vec::new(),
+                vague: Vec::new(),
             });
         }
         timeline
@@ -1357,6 +1454,32 @@ mod tests {
         assert_eq!(covers.after(3), [at[4][0].rect]);
     }
 
+    /// Dragged by 100 along both axes, then on along one of them. Along the other it went on by 50 as
+    /// well and came back, so two readings have it at the same height or nearly so.
+    #[test]
+    fn what_turns_round_while_it_goes_on_along_the_other_axis_is_covered() {
+        for off in [0.0, 1.0, -1.0] {
+            let at = [
+                (300.0, 300.0),
+                (200.0, 400.0),
+                (100.0, 400.0 + off),
+                (0.0, 300.0),
+            ];
+            let down = at.map(|(x, y)| [secret(1, x, y)]);
+            let covers = Slow::new(&down.each_ref().map(|c| c.as_slice())).after(1);
+            assert!(
+                hides(&covers, Rect::new(150.0, 449.0, 100.0, 16.0)),
+                "{off}"
+            );
+            let right = at.map(|(x, y)| [secret(1, y, x)]);
+            let covers = Slow::new(&right.each_ref().map(|c| c.as_slice())).after(1);
+            assert!(
+                hides(&covers, Rect::new(449.0, 150.0, 100.0, 16.0)),
+                "{off}"
+            );
+        }
+    }
+
     /// The page jumps by more than a line. The address moves with its element, unless it is
     /// another copy that came into view while the first one left.
     #[test]
@@ -1388,6 +1511,7 @@ mod tests {
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
                 moved: Vec::new(),
+                vague: Vec::new(),
             });
         }
         timeline
@@ -1556,6 +1680,177 @@ mod tests {
 
     /// The window moves with what is in it.
     #[test]
+    fn only_the_places_right_before_and_after_a_frame_are_located() {
+        let room = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let [a, b, c] = [100.0, 200.0, 300.0].map(|y| [secret(1, 50.0, y)]);
+        let whole = [wide_secret(1, 0.0, 400.0, 800.0)];
+        let zero = Instant::now();
+        let readings: [(u64, u64, &[Cover]); 4] = [
+            (0, 10, &a),
+            (1000, 1010, &b),
+            (2000, 2010, &c),
+            (3000, 3010, &whole),
+        ];
+        let timeline = timeline_with(zero, &[seen(1, room)], &readings);
+        let located = |at| -> Vec<Rect> {
+            let located = timeline.located(zero + ms(at));
+            located.iter().map(|c| c.rect).collect()
+        };
+        assert_eq!(located(500), [a[0].rect, b[0].rect]);
+        assert_eq!(located(1500), [b[0].rect, c[0].rect]);
+        // As wide as the window, so it can be anywhere in there.
+        assert_eq!(located(2500), [c[0].rect]);
+        // Everything on the way is covered all the same.
+        assert!(hides(
+            &rects(&timeline, zero + ms(500)),
+            a[0].rect.hull(&b[0].rect)
+        ));
+    }
+
+    /// Without a reading that knows where behind the bar the secret is.
+    #[test]
+    fn a_secret_behind_a_bar_can_be_anywhere_there() {
+        let bar = Rect::new(0.0, 0.0, 800.0, 90.0);
+        let (above, below) = (secret(1, 50.0, 40.0), secret(1, 50.0, 300.0));
+        let zero = Instant::now();
+        let mut timeline = Timeline::new();
+        let mut read = |at: u64, covers: &[Cover], window: u64| {
+            timeline.push(CoverSet {
+                started: zero + ms(at),
+                asked: zero + ms(at),
+                finished: zero + ms(at + 10),
+                windows: vec![seen(1, HERE)],
+                covers: covers.to_vec(),
+                out_of_view: Vec::new(),
+                edited: Vec::new(),
+                moved: Vec::new(),
+                vague: vec![Vague { window, area: bar }],
+            });
+        };
+        // Something else is behind the bar at first, and the bar of another window at the end.
+        read(0, slice::from_ref(&below), 1);
+        read(1000, slice::from_ref(&below), 1);
+        read(2000, slice::from_ref(&above), 1);
+        read(3000, slice::from_ref(&above), 1);
+        read(4000, slice::from_ref(&below), 1);
+        read(5000, slice::from_ref(&below), 1);
+        read(6000, slice::from_ref(&above), 2);
+        read(7000, slice::from_ref(&above), 2);
+        let is_covered = |at| hides(&rects(&timeline, zero + ms(at)), bar);
+        // Also between the readings before and after.
+        let covered = [400, 1500, 2500, 3500, 4500, 5500, 6400].map(is_covered);
+        assert_eq!(covered, [false, true, true, true, false, false, false]);
+        // It says nothing about where the secret is.
+        let located = timeline.located(zero + ms(2500));
+        assert!(located.contains(&above) && located.iter().all(|c| c.rect != bar));
+    }
+
+    #[test]
+    fn a_bar_with_a_secret_behind_it_is_dragged_along() {
+        let zero = Instant::now();
+        let mut timeline = Timeline::new();
+        for (at, down) in [(0, 0.0), (1000, 0.0), (2000, 200.0), (3000, 200.0)] {
+            let bar = Rect::new(0.0, 100.0 + down, 800.0, 90.0);
+            timeline.push(CoverSet {
+                started: zero + ms(at),
+                asked: zero + ms(at),
+                finished: zero + ms(at + 10),
+                windows: vec![seen(1, Rect::new(0.0, 100.0 + down, 800.0, 600.0))],
+                covers: vec![secret(1, 50.0, 140.0 + down)],
+                out_of_view: Vec::new(),
+                edited: Vec::new(),
+                moved: Vec::new(),
+                vague: vec![Vague {
+                    window: 1,
+                    area: bar,
+                }],
+            });
+        }
+        let way = Rect::new(0.0, 100.0, 800.0, 290.0);
+        let is_covered = |at| hides(&rects(&timeline, zero + ms(at)), way);
+        assert_eq!([400, 1500, 2700].map(is_covered), [false, true, false]);
+    }
+
+    /// Its middle stays where it is, and the bar goes along with its upper edge.
+    #[test]
+    fn a_window_with_a_secret_behind_a_bar_is_covered_while_it_is_resized() {
+        let zero = Instant::now();
+        let mut timeline = Timeline::new();
+        for (at, y, h) in [
+            (0, 100.0, 1000.0),
+            (1000, 100.0, 1000.0),
+            (2000, 300.0, 600.0),
+            (3000, 300.0, 600.0),
+        ] {
+            timeline.push(CoverSet {
+                started: zero + ms(at),
+                asked: zero + ms(at),
+                finished: zero + ms(at + 10),
+                windows: vec![seen(1, Rect::new(0.0, y, 800.0, h))],
+                covers: vec![secret(1, 50.0, y + 40.0)],
+                out_of_view: Vec::new(),
+                edited: Vec::new(),
+                moved: Vec::new(),
+                vague: vec![Vague {
+                    window: 1,
+                    area: Rect::new(0.0, y, 800.0, 90.0),
+                }],
+            });
+        }
+        let between = Rect::new(400.0, 200.0, 300.0, 90.0);
+        let is_covered = |at| hides(&rects(&timeline, zero + ms(at)), between);
+        assert_eq!([400, 1500, 2700].map(is_covered), [false, true, false]);
+    }
+
+    #[test]
+    fn nothing_is_added_to_the_covers_of_a_settled_frame() {
+        let room = Rect::new(0.0, 0.0, 800.0, 600.0);
+        // The page goes down and up again at different speeds, and rests in between.
+        let mut y = 300.0;
+        let steps = [
+            40.0, 40.0, -10.0, -90.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 120.0, -120.0, 60.0, 0.0,
+            -60.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        let secrets = steps.map(|step| {
+            y += step;
+            [secret(1, 50.0, y), secret(2, 90.0, y + 60.0)]
+        });
+        // Every so many readings start together, because they use the same older answer of an app.
+        for (pause, together) in [(90u64, 1), (170, 1), (260, 1), (530, 1), (90, 2), (170, 3)] {
+            let zero = Instant::now();
+            let starts = |i: u64| ms(i / together * together * pause);
+            let end = (steps.len() as u64 - 1) / together * together * pause;
+            let mut settled: HashMap<u64, Vec<Rect>> = HashMap::new();
+            let mut timeline = Timeline::new();
+            for (i, secrets) in (0..).zip(&secrets) {
+                timeline.push(CoverSet {
+                    started: zero + starts(i),
+                    asked: zero + ms(i * pause),
+                    finished: zero + ms(i * pause + 40),
+                    windows: vec![seen(1, room)],
+                    covers: secrets.to_vec(),
+                    out_of_view: Vec::new(),
+                    edited: Vec::new(),
+                    moved: Vec::new(),
+                    vague: Vec::new(),
+                });
+                for at in (200..end).step_by(10) {
+                    let captured = zero + ms(at);
+                    if timeline.is_settled(captured) {
+                        let covers = rects(&timeline, captured);
+                        let before = settled.entry(at).or_insert_with(|| covers.clone());
+                        assert_eq!(*before, covers, "{at} ms, {together} every {pause} ms");
+                    }
+                }
+            }
+            // It doesn't take for ever.
+            let last = settled.keys().max().unwrap();
+            let longest = 520 + 2 * pause * together;
+            assert!(last + longest >= end, "{together} every {pause} ms");
+        }
+    }
+
+    #[test]
     fn a_dragged_window_takes_its_secrets_along() {
         let drag = |at: &[(f64, bool)]| {
             let zero = Instant::now();
@@ -1572,6 +1867,7 @@ mod tests {
                     out_of_view: Vec::new(),
                     edited: Vec::new(),
                     moved: Vec::new(),
+                    vague: Vec::new(),
                 });
             }
             Slow(zero, timeline)
@@ -1633,6 +1929,7 @@ mod tests {
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
                 moved: Vec::new(),
+                vague: Vec::new(),
             });
         }
         let at = |time| timeline.windows(zero + ms(time))[0].id;
@@ -1693,6 +1990,7 @@ mod tests {
                     out_of_view: vec![secret(1, 50.0, 100.0)],
                     edited: Vec::new(),
                     moved: Vec::new(),
+                    vague: Vec::new(),
                 });
             }
             rects(&timeline, zero + ms(1200))
@@ -1812,6 +2110,7 @@ mod tests {
                 out_of_view: out_of_view.to_vec(),
                 edited: Vec::new(),
                 moved: Vec::from_iter((started == 1000).then_some(moved)),
+                vague: Vec::new(),
             });
         }
         rects(&timeline, zero + ms(1050))
@@ -1938,6 +2237,7 @@ mod tests {
                 out_of_view: Vec::new(),
                 edited: Vec::new(),
                 moved: Vec::from_iter((started == 1250).then_some(moved)),
+                vague: Vec::new(),
             });
         }
         assert!(hides(&rects(&timeline, zero + ms(1000)), HERE));
@@ -1968,6 +2268,7 @@ mod tests {
                         out_of_view: Vec::new(),
                         edited: edited.to_vec(),
                         moved: Vec::new(),
+                        vague: Vec::new(),
                     });
                 }
                 rects(&timeline, zero + ms(900))

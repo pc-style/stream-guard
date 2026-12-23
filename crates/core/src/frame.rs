@@ -12,3 +12,10 @@ pub struct Frame {
     pub desktop: Rect,
     pub pixels: Vec<u8>,
 }
+
+impl Frame {
+    /// Whether this shows the same part of the desktop, in the same size.
+    pub(crate) fn is_like(&self, other: &Self) -> bool {
+        (self.width, self.height, self.desktop) == (other.width, other.height, other.desktop)
+    }
+}

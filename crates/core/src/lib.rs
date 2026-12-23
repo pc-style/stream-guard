@@ -4,6 +4,7 @@ mod buffer;
 mod config;
 mod cover;
 mod detect;
+mod fill;
 mod frame;
 mod geometry;
 mod paint;
@@ -11,15 +12,16 @@ mod reading;
 mod scan;
 mod timeline;
 
-pub use buffer::DelayBuffer;
+pub use buffer::{DelayBuffer, HeldFrame};
 pub use config::{Config, DuplicatePhrase, OnSecret};
 pub use cover::{Cover, CoverReason, CoverSet, SeenWindow};
 pub use detect::{Detector, Found, Kind};
+pub use fill::Filler;
 pub use frame::Frame;
 pub use geometry::Rect;
 pub use paint::{paint_all, paint_covers};
 pub use reading::{
-    Content, Moved, ReadError, ReadRequest, Reading, Run, RunId, TextReader, Unreadable,
+    Content, Moved, ReadError, ReadRequest, Reading, Run, RunId, TextReader, Unreadable, Vague,
     WindowReading,
 };
 pub use scan::Scanner;
