@@ -649,7 +649,7 @@ impl WindowScan<'_> {
         // Even the narrowest letters are wider than a tenth of their height. Some apps answer with
         // the place of the text cursor.
         let fits: f64 = rects.iter().map(|rect| rect.w / (0.1 * rect.h)).sum();
-        let is_wide_enough = fits >= characters || rects.iter().any(|rect| self.is_all(rect));
+        let is_wide_enough = fits >= characters || self.is_anywhere(&rects);
         (rects.iter().all(Rect::is_usable) && is_wide_enough).then_some(rects)
     }
 
@@ -683,20 +683,18 @@ impl WindowScan<'_> {
         // The text can be somewhere else than its element. That matters for passwords too, because
         // Edge can show one without telling anyone.
         let rects = match (self.locate)(*id, whole.clone()) {
-            Some(rects) if rects.is_empty() => Some(rects),
-            Some(rects) if self.is_anywhere(&rects) => Some(vec![self.window.frame]),
+            Some(rects) if rects.is_empty() || self.is_anywhere(&rects) => Some(rects),
             _ => None,
         };
         self.cover(run, whole, kind, text, rects);
     }
 
-    /// Whether a text at `rects` can be anywhere in the window. Some readers give that as rows.
+    /// Whether a text at `rects` can be anywhere in the window.
     fn is_anywhere(&self, rects: &[Rect]) -> bool {
-        let all = rects.iter().copied().reduce(|a, b| a.hull(&b));
-        all.is_some_and(|all| self.is_all(&all))
+        rects.iter().any(|rect| self.is_all(rect))
     }
 
-    /// Whether this is the whole window. Rows of it don't add up to exactly its height.
+    /// Whether this is the whole window.
     fn is_all(&self, rect: &Rect) -> bool {
         rect.inflated(0.5).holds(&self.window.frame)
     }
@@ -716,7 +714,8 @@ impl WindowScan<'_> {
         let outside = |rect: &Rect| frame.is_usable() && rect.intersection(&frame).is_none();
         let is_known = rects.as_ref().is_some_and(|r| !r.iter().any(outside));
         let mut rects = rects.unwrap_or_default();
-        let is_anywhere = self.is_anywhere(&rects);
+        // Then it can't be anywhere else in there.
+        let fills_window = self.is_all(&frame);
         let around = usable_or(frame, usable_or(self.window.frame, EVERYWHERE));
         if !is_known {
             rects.push(around);
@@ -726,7 +725,7 @@ impl WindowScan<'_> {
         let whole = self.wholes.entry(run);
         let whole = *whole.or_insert_with(|| element.map(|e| self.keys.hash_one((e, text))));
         let cover = |rect| Cover {
-            anywhere: is_anywhere || self.is_all(&rect),
+            anywhere: self.is_all(&rect) && !fills_window,
             rect: grown(rect),
             reason: CoverReason::Secret(kind),
             window: self.window.id,
@@ -2057,31 +2056,47 @@ mod tests {
         }
     }
 
-    /// The heights of these rows add up to a little less than the height of the window.
-    #[test]
-    fn covers_the_window_when_a_password_can_be_in_any_row_of_it() {
-        let frame = Rect::new(0.0, 0.0, 1000.0, 670.0);
-        let height = frame.h / 11.0;
-        let rows = (0..11).map(|row| Rect::new(0.0, f64::from(row) * height, 1000.0, height));
-        let covers = Screen::default()
-            .cell(Rect::new(100.0, 0.0, 200.0, 30.0), 8.0, "")
-            .password()
-            .answers(Some(rows.collect()))
-            .scan(&mut Scanner::new(), 1, frame, &Kind::ALL);
-        assert!(hides(&covers, frame.inflated(-1.0)));
-    }
-
-    /// Some readers give the window as rows, and the last row is far from the first.
     #[test]
     fn joins_a_secret_that_can_be_anywhere_in_the_window() {
-        let rows = [0.0, 400.0].map(|y| Rect::new(0.0, y, 1000.0, 400.0));
         let covers = Screen::default()
             .text(0.0, 0.0, "ada@")
             .text(32.0, 0.0, "example.com")
-            .answers(Some(rows.into()))
+            .answers(Some(vec![WINDOW]))
             .covers();
-        assert!(rows.iter().all(|row| hides(&covers, row.inflated(-1.0))));
-        assert!(covers.iter().all(|cover| cover.anywhere));
+        assert!(hides(&covers, WINDOW.inflated(-1.0)));
+    }
+
+    #[test]
+    fn only_the_whole_window_says_nothing_about_the_place() {
+        let small = Rect::new(100.0, 100.0, 120.0, 32.0);
+        let line = |x, y| Rect::new(x, y, 60.0, 16.0);
+        let anywhere = |screen: Screen, window: Rect, places: &[Rect]| -> Vec<bool> {
+            let screen = screen.answers(Some(places.to_vec()));
+            let covers = screen.scan(&mut Scanner::new(), 1, window, &Kind::ALL);
+            covers.iter().map(|cover| cover.anywhere).collect()
+        };
+        let text = || Screen::default().cell(line(100.0, 100.0), 8.0, "ada@example.com");
+        let password = || {
+            Screen::default()
+                .cell(line(100.0, 100.0), 8.0, "")
+                .password()
+        };
+        for screen in [text(), password()] {
+            assert_eq!(anywhere(screen, WINDOW, &[WINDOW]), [true]);
+        }
+        for screen in [text(), password()] {
+            // Where it was found, and that it may have moved since.
+            let places = [line(100.0, 100.0), WINDOW];
+            assert_eq!(anywhere(screen, WINDOW, &places), [false, true]);
+        }
+        // A line can be as wide as the window, and two lines can reach from corner to corner.
+        let wide = Rect::new(100.0, 100.0, 120.0, 16.0);
+        assert_eq!(anywhere(text(), small, &[wide]), [false]);
+        let corners = [line(160.0, 100.0), line(100.0, 116.0)];
+        let wrapped = || Screen::default().cell(small, 8.0, "ada@example.com");
+        assert_eq!(anywhere(wrapped(), small, &corners), [false, false]);
+        // It fills the window, so it can't be anywhere else in there.
+        assert_eq!(anywhere(wrapped(), small, &[small]), [false]);
     }
 
     #[test]

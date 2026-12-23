@@ -16,7 +16,7 @@ pub struct Cover {
     /// Stands for the element that shows the secret and all of its text. `None` when nobody knows, or
     /// when that text holds the secret more than once and doesn't say which one this is.
     pub element: Option<u64>,
-    /// Whether nobody knows where in the window the text is. Then such covers fill all of it.
+    /// Whether this is the whole window because nobody knows where in there the text is.
     pub anywhere: bool,
 }
 

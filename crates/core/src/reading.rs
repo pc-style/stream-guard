@@ -17,8 +17,9 @@ pub trait TextReader {
     /// Where `range` of a run from the latest reading sits on screen, one rectangle per line. None
     /// at all when it doesn't show, because it is scrolled away or behind another window.
     /// `None` when the app can't say, or when the text changed since it was read. The frame of the
-    /// whole window when the text may be somewhere else than its element. When the text has moved
-    /// and [`Self::moved`] says so, this is the place where it was read.
+    /// whole window, perhaps next to the places where the text was found, when it may be somewhere
+    /// else in there. When the text has moved and [`Self::moved`] says so, this is the place where
+    /// it was read.
     fn locate(&mut self, run: RunId, range: Range<usize>) -> Option<Vec<Rect>>;
 
     /// What moved after the latest reading, as far as `locate` noticed.

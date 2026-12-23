@@ -205,7 +205,8 @@ impl TextReader for Reader {
             let pages = self.pages.entry(window.id).or_default();
             let place = pages.locate(bus, &self.desktop, window, piece, range);
             let places = bus.run(before(deadline, place)).flatten();
-            let places = places.unwrap_or_else(|| page::rows(&window.frame));
+            let places = places.filter(|places| *places != page::rows(&window.frame));
+            let places = places.unwrap_or_else(|| vec![window.frame]);
             // It was in view when it was read.
             return Some(places).filter(|places| !places.is_empty());
         }
@@ -215,7 +216,7 @@ impl TextReader for Reader {
             .filter(|places| !places.is_empty());
         // The element's own place is no use when its text is somewhere else.
         if places.is_none() && !piece.fits_its_frame() {
-            return Some(page::rows(&window.frame));
+            return Some(vec![window.frame]);
         }
         places
     }
