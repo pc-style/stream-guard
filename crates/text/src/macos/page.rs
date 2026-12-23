@@ -543,7 +543,10 @@ impl Checks {
         let bar = bars().fold(bar, |all, bar| all.hull(&bar));
         let area = match there {
             Some(point) => scrolled::around(point, &piece.whole?).intersection(&page.frame)?,
-            None => bar,
+            None => {
+                let page = page.frame;
+                scrolled::behind(text, &bar, &page, then, now)
+            }
         };
         let (then, now) = (then.clone(), now.clone());
         let texts = (text, &around[..]);
@@ -596,7 +599,12 @@ impl Checks {
             }
             match self.shown_at(page, next, point, limits) {
                 Ok(Some(Shown::Itself | Shown::Control(_))) => is_next = true,
-                Ok(Some(Shown::Other(shown))) if around.contains(&shown) => return false,
+                Ok(Some(Shown::Other(shown))) => {
+                    let is_around = self::around(next, limits).map(|all| all.contains(&shown));
+                    if around.contains(&shown) || is_around.unwrap_or(true) {
+                        return false;
+                    }
+                }
                 _ => {}
             }
         }

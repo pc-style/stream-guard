@@ -157,20 +157,16 @@ impl<'a> Judge<'a> {
                 .collect(),
         };
         let shown = outlines.iter().filter(|(_, o)| o.steps >= FEWEST_STEPS);
-        // A third of a letter is often enough to guess it. Other text in its place has a few of the
-        // steps by chance, and more when the colours only have to be alike. So then the letter next to
-        // it has to show as well, as it does behind a see-through cover.
         let seen: HashSet<(usize, usize)> = shown
             .clone()
-            .filter(|(_, o)| o.steps >= FEWEST_ALIKE)
-            .filter(|(_, o)| o.alike * 3 >= o.steps || o.kept * 5 >= o.steps * 4)
+            .filter(|(_, o)| o.is_alike())
             .map(|(which, _)| *which)
             .collect();
         let has_next = |(i, j): (usize, usize)| {
             seen.contains(&(i, j + 1)) || j > 0 && seen.contains(&(i, j - 1))
         };
         let is_readable = |(which, o): &&((usize, usize), Outline)| {
-            o.same * 3 >= o.steps || seen.contains(which) && has_next(*which)
+            o.is_same() || seen.contains(which) && has_next(*which)
         };
         Some(Look {
             reported: outlines.len(),
@@ -231,10 +227,11 @@ impl<'a> Judge<'a> {
             .map(|(right, down)| [x + right * rest[0], y + down * rest[1], w, h]);
         let parts = parts.map(|part| outline((pixels, part), here, self.width));
         let left = |o: &Outline| {
+            let part = |of: usize| of * 1000 / o.steps.max(1);
             (
                 o.steps >= FEWEST_STEPS,
-                o.same * 1000 / o.steps.max(1),
-                o.alike,
+                (o.is_same(), o.is_alike()),
+                (part(o.same), part(o.alike), part(o.kept)),
             )
         };
         parts.into_iter().max_by_key(left).unwrap_or_default()
@@ -258,6 +255,21 @@ struct Outline {
     kept: usize,
     alike: usize,
     same: usize,
+}
+
+impl Outline {
+    /// A third of a letter is often enough to guess it.
+    fn is_same(&self) -> bool {
+        self.same * 3 >= self.steps
+    }
+
+    /// Whether it shows if the letter next to it does as well, as behind a see-through cover. Other
+    /// text in its place has a few of the steps by chance, and more when the colours only have to be
+    /// alike.
+    fn is_alike(&self) -> bool {
+        self.steps >= FEWEST_ALIKE
+            && (self.alike * 3 >= self.steps || self.kept * 5 >= self.steps * 4)
+    }
 }
 
 /// Compares two pictures of a letter. Each comes with its place.
@@ -594,6 +606,34 @@ mod tests {
             assert_eq!(look(&output).readable, 2);
             assert_eq!(look(&output.covered(188..210, 30..50, INK)).readable, 0);
         }
+    }
+
+    /// The part that shows through a see-through cover counts, although no part has the same colours.
+    #[test]
+    fn a_cut_letter_behind_a_see_through_cover_can_be_read() {
+        const LIT: [u8; 4] = [255; 4];
+        const DIM: [u8; 4] = [128; 4];
+        let start = Instant::now();
+        // The lower third of each letter is further to the right.
+        let mut whole = Picture::page(2, 140).covered(148..170, 30..50, [0; 4]);
+        let mut output = Picture::page(3, 180).covered(188..210, 30..50, [0; 4]);
+        for x in [152, 160] {
+            whole.fill(x..x + 2, 34..42, LIT);
+            whole.fill(x + 2..x + 4, 42..46, LIT);
+            output.fill(x + 40..x + 42, 34..42, DIM);
+        }
+        let shots = [Shot {
+            first: start,
+            last: start,
+            picture: Packed::new(whole.0.as_flattened()),
+        }];
+        let top = vec![vec![
+            Some([180.0, 30.0, 8.0, 8.0]),
+            Some([188.0, 30.0, 8.0, 8.0]),
+        ]];
+        let layouts = [((1, 2), letters(140.0)), ((1, 3), top)].into();
+        let look = Judge::new(&shots, &layouts, WIDTH).look(start, output.0.as_flattened());
+        assert_eq!(look.map(|look| look.readable), Some(2));
     }
 
     #[test]

@@ -678,7 +678,10 @@ impl Pages {
                     .place(&area)
                     .intersection(&window.frame)?
             }
-            None => bar,
+            None => {
+                let page = part.piece.placement.place(&page);
+                scrolled::behind(element, &bar, &page, &then, &places)
+            }
         };
         let in_window = |area: &Rect| area.moved(-window.frame.x, -window.frame.y);
         let view = in_window(&part.piece.placement.place(&page));
@@ -692,7 +695,7 @@ impl Pages {
             };
             if shown == *next || is_inside(bus, shown.clone(), next).await {
                 is_next = true;
-            } else if inside.contains(&shown) {
+            } else if inside.contains(&shown) || is_around(bus, &shown, next, inside).await {
                 // The page lets the mouse through this one, so perhaps also through the text.
                 return None;
             }
@@ -1371,6 +1374,26 @@ async fn is_inside(bus: &Bus, mut element: Element, outer: &Element) -> bool {
         element = above;
     }
     false
+}
+
+/// Whether an element is around a text, up to what that has in common with `inside`. Also when nobody
+/// can say.
+async fn is_around(bus: &Bus, outer: &Element, text: &Element, inside: &[Element]) -> bool {
+    const DEEPEST: usize = 256;
+    let mut element = text.clone();
+    for _ in 0..DEEPEST {
+        let Ok(Some(above)) = parent(bus, &element).await else {
+            return true;
+        };
+        if above == *outer {
+            return true;
+        }
+        if inside.contains(&above) {
+            return false;
+        }
+        element = above;
+    }
+    true
 }
 
 fn contains(frame: &Rect, (x, y): Point) -> bool {

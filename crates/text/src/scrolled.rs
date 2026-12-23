@@ -35,7 +35,7 @@ pub(crate) fn has_scrolled_under<T: Eq + Hash>(
     };
     let along = that_moved((right, down), then, now).map(|(_, place)| *place);
     along.reduce(|a, b| a.hull(&b)).is_some_and(|along| {
-        if down.abs() >= right.abs() {
+        if is_upright((right, down)) {
             along.h > bar.h
         } else {
             along.w > bar.w
@@ -46,7 +46,7 @@ pub(crate) fn has_scrolled_under<T: Eq + Hash>(
 /// The texts that scrolled along with `text` and show next to `bar` in `page`, the closest first,
 /// each with the place of its first letter. When the page has one of them let the mouse through, as
 /// while a row of a list is dragged, it can move `text` out of there and nothing it says would show
-/// that.
+/// that. The numbers beside such rows stay as they are, so only what is in line with `text` counts.
 pub(crate) fn next_to<'a, T: Eq + Hash>(
     text: &T,
     bar: &Rect,
@@ -57,8 +57,16 @@ pub(crate) fn next_to<'a, T: Eq + Hash>(
     let Some((by, own)) = shift(text, then, now).zip(now.get(text)) else {
         return Vec::new();
     };
+    let is_in_line = |place: &Rect| {
+        if is_upright(by) {
+            place.x < own.right() && own.x < place.right()
+        } else {
+            place.y < own.bottom() && own.y < place.bottom()
+        }
+    };
     let shown = that_moved(by, then, now)
-        .filter(|(_, place)| page.holds(place) && place.intersection(bar).is_none());
+        .filter(|(_, place)| page.holds(place) && place.intersection(bar).is_none())
+        .filter(|(_, place)| is_in_line(place));
     let mut shown: Vec<(&T, Rect)> = shown.map(|(of, place)| (of, *place)).collect();
     shown.sort_by(|(_, a), (_, b)| gap(a, own).total_cmp(&gap(b, own)));
     /// Letters are hardly smaller, and rows hardly lower.
@@ -113,6 +121,28 @@ pub(crate) fn that_stayed<T: Clone + Eq + Hash>(then: &Places<T>, now: &Places<T
 /// it by less than its size, and then it still shows there.
 pub(crate) fn around((x, y): (f64, f64), size: &Rect) -> Rect {
     Rect::new(x - size.w, y - size.h, 2.0 * size.w, 2.0 * size.h)
+}
+
+/// Where a text can be that went behind `bar` with both ends. The page may have moved it from there
+/// under another bar beside it, and then only that one shows. So this is as wide as the `page`, or
+/// as high when it scrolled sideways.
+pub(crate) fn behind<T: Eq + Hash>(
+    text: &T,
+    bar: &Rect,
+    page: &Rect,
+    then: &Places<T>,
+    now: &Places<T>,
+) -> Rect {
+    if shift(text, then, now).is_none_or(is_upright) {
+        Rect::new(page.x, bar.y, page.w, bar.h)
+    } else {
+        Rect::new(bar.x, page.y, bar.w, page.h)
+    }
+}
+
+/// Whether something moved up or down rather than sideways.
+fn is_upright((right, down): (f64, f64)) -> bool {
+    down.abs() >= right.abs()
 }
 
 fn shift<T: Eq + Hash>(of: &T, then: &Places<T>, now: &Places<T>) -> Option<(f64, f64)> {
@@ -212,28 +242,55 @@ mod tests {
         assert_eq!(next(&after), ["line 5"]);
     }
 
-    /// Rows can be dragged while the numbers beside them stay, so the rows count first.
+    /// Rows can be dragged while the numbers beside them stay, so those don't count.
     #[test]
-    fn rows_are_closer_than_what_is_beside_them() {
+    fn only_what_is_in_line_is_next_to_it() {
+        let turned = |page: Places<&'static str>| -> Places<&'static str> {
+            let turn = |r: Rect| Rect::new(r.y, r.x, r.h, r.w);
+            page.into_iter().map(|(of, r)| (of, turn(r))).collect()
+        };
         let page = |scroll: f64| {
             let mut page = page(scroll);
-            page.insert("4.", Rect::new(-10.0, 150.0 - scroll, 12.0, 16.0));
+            for (number, y) in [("4.", 150.0), ("5.", 180.0), ("a", 152.0)] {
+                page.insert(number, Rect::new(4.0, y - scroll, 12.0, 16.0));
+            }
             page
         };
-        let next = |own: &'static str, scroll| {
-            let (then, now) = (page(0.0), page(scroll));
-            let next = next_to(
-                &own,
-                &BAR,
-                &Rect::new(-20.0, 0.0, 620.0, 400.0),
-                &then,
-                &now,
-            );
-            Vec::from_iter(next.into_iter().map(|(text, _)| *text))
-        };
-        assert_eq!(next("secret", 105.0), ["line 4", "4.", "line 5"]);
+        let (then, now) = (page(0.0), page(105.0));
+        let next = next_to(&"secret", &BAR, &VIEW, &then, &now).into_iter();
+        assert_eq!(
+            Vec::from_iter(next.map(|(of, _)| *of)),
+            ["line 4", "line 5"]
+        );
+        // The same for a page that scrolls sideways.
+        let (bar, view) = (
+            Rect::new(0.0, 0.0, 40.0, 600.0),
+            Rect::new(0.0, 0.0, 400.0, 600.0),
+        );
+        let (then, now) = (turned(then), turned(now));
+        let next = next_to(&"secret", &bar, &view, &then, &now).into_iter();
+        assert_eq!(
+            Vec::from_iter(next.map(|(of, _)| *of)),
+            ["line 4", "line 5"]
+        );
+    }
+
+    #[test]
+    fn the_lines_around_a_text_are_closest_to_it() {
         // Lines 2 and 4 are just as close.
         assert_eq!(closest_to(&"secret", &page(0.0))[2], "beside it");
+    }
+
+    #[test]
+    fn a_text_behind_a_bar_can_be_behind_one_beside_it() {
+        let bar = Rect::new(0.0, 0.0, 250.0, 40.0);
+        let area = behind(&"secret", &bar, &VIEW, &page(0.0), &page(105.0));
+        assert_eq!(area, Rect::new(0.0, 0.0, 600.0, 40.0));
+        let mut aside = page(0.0);
+        aside.insert("secret", Rect::new(-80.0, 120.0, 300.0, 16.0));
+        let column = Rect::new(0.0, 100.0, 100.0, 200.0);
+        let area = behind(&"secret", &column, &VIEW, &page(0.0), &aside);
+        assert_eq!(area, Rect::new(0.0, 0.0, 100.0, 400.0));
     }
 
     #[test]

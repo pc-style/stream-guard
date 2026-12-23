@@ -450,7 +450,16 @@ impl Entry {
                 self.arrivals.push(cover.clone());
             }
         }
-        // A bar that a secret can be behind goes along with its window.
+        // A bar that a secret can be behind goes along with its window. When that gets another
+        // size, nothing says where the bar went.
+        for cover in before.vague.iter().chain(&self.vague) {
+            let frames = [&before.windows, &self.windows].map(|w| frame_of(w, cover.window));
+            let is_resized =
+                |(from, to): (Rect, Rect)| (from.w - to.w).abs().max((from.h - to.h).abs()) > 1.0;
+            if frames[0].zip(frames[1]).is_some_and(is_resized) {
+                self.unsure.push(cover.clone());
+            }
+        }
         let then = before.vague.iter().map(|c| (c, dragged(c)));
         let now = self.vague.iter().map(|c| (c, dragged(c).back()));
         for (cover, by) in then.chain(now).filter(|(_, by)| !by.is_still()) {
@@ -1731,6 +1740,37 @@ mod tests {
         }
         let way = Rect::new(0.0, 100.0, 800.0, 290.0);
         let is_covered = |at| hides(&rects(&timeline, zero + ms(at)), way);
+        assert_eq!([400, 1500, 2700].map(is_covered), [false, true, false]);
+    }
+
+    /// Its middle stays where it is, and the bar goes along with its upper edge.
+    #[test]
+    fn a_window_with_a_secret_behind_a_bar_is_covered_while_it_is_resized() {
+        let zero = Instant::now();
+        let mut timeline = Timeline::new();
+        for (at, y, h) in [
+            (0, 100.0, 1000.0),
+            (1000, 100.0, 1000.0),
+            (2000, 300.0, 600.0),
+            (3000, 300.0, 600.0),
+        ] {
+            timeline.push(CoverSet {
+                started: zero + ms(at),
+                asked: zero + ms(at),
+                finished: zero + ms(at + 10),
+                windows: vec![seen(1, Rect::new(0.0, y, 800.0, h))],
+                covers: vec![secret(1, 50.0, y + 40.0)],
+                out_of_view: Vec::new(),
+                edited: Vec::new(),
+                moved: Vec::new(),
+                vague: vec![Vague {
+                    window: 1,
+                    area: Rect::new(0.0, y, 800.0, 90.0),
+                }],
+            });
+        }
+        let between = Rect::new(400.0, 200.0, 300.0, 90.0);
+        let is_covered = |at| hides(&rects(&timeline, zero + ms(at)), between);
         assert_eq!([400, 1500, 2700].map(is_covered), [false, true, false]);
     }
 
