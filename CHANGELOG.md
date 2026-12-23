@@ -6,6 +6,7 @@ Notable changes are documented here.
 
 - While you scroll fast, viewers see the page scroll instead of a grey window. When it goes by too fast for that, the window keeps its last picture for up to three seconds.
 - A secret behind a bar that stays at the top of a page now covers only that bar, not the whole window.
+- When you dragged a window and it turned round along one axis only, part of a secret could show for a moment. Now it stays covered.
 
 ## 2.0.3
 

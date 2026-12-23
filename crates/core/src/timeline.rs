@@ -704,14 +704,16 @@ struct Motion {
 
 impl Motion {
     /// How much further than the place between them something can have gone when `last` turned
-    /// into this motion. Zero along each axis on which it didn't turn round.
+    /// into this motion. Zero along each axis on which it didn't turn round. When it goes on along one
+    /// axis and stops along the other, nothing says whether it turned there, so that counts as well.
     ///
     /// At a steady speed `v`, going `o` past the turn and back while covering a distance `d` in a
     /// time `t` means `v * t = d + 2 * o`. The turn can lie in either of the two motions.
     fn past_turn(&self, last: &Motion) -> Shift {
         let along = |axis: fn(&Shift) -> f64| {
             let (from, to) = (axis(&last.shift), axis(&self.shift));
-            if from.abs() <= 1.0 || to.abs() <= 1.0 || from * to > 0.0 {
+            // What is where it was before can have turned round halfway.
+            if from.abs() <= 1.0 || to.abs() > 1.0 && from * to > 0.0 {
                 return 0.0;
             }
             let speeds = [&self.speed, &last.speed, &last.speed_before].map(axis);
@@ -1450,6 +1452,32 @@ mod tests {
         // Before that it only went left, and in the end it stands still.
         assert_eq!(covers.after(0), [Rect::new(200.0, 50.0, 300.0, 16.0)]);
         assert_eq!(covers.after(3), [at[4][0].rect]);
+    }
+
+    /// Dragged by 100 along both axes, then on along one of them. Along the other it went on by 50 as
+    /// well and came back, so two readings have it at the same height or nearly so.
+    #[test]
+    fn what_turns_round_while_it_goes_on_along_the_other_axis_is_covered() {
+        for off in [0.0, 1.0, -1.0] {
+            let at = [
+                (300.0, 300.0),
+                (200.0, 400.0),
+                (100.0, 400.0 + off),
+                (0.0, 300.0),
+            ];
+            let down = at.map(|(x, y)| [secret(1, x, y)]);
+            let covers = Slow::new(&down.each_ref().map(|c| c.as_slice())).after(1);
+            assert!(
+                hides(&covers, Rect::new(150.0, 449.0, 100.0, 16.0)),
+                "{off}"
+            );
+            let right = at.map(|(x, y)| [secret(1, y, x)]);
+            let covers = Slow::new(&right.each_ref().map(|c| c.as_slice())).after(1);
+            assert!(
+                hides(&covers, Rect::new(449.0, 150.0, 100.0, 16.0)),
+                "{off}"
+            );
+        }
     }
 
     /// The page jumps by more than a line. The address moves with its element, unless it is
