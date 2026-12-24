@@ -325,6 +325,10 @@ impl Checks {
             front: Vec::new(),
             watched: vec![place.inflated(REACH)],
         };
+        // The page may have moved it anywhere in there, and only showed one end of it.
+        if let Seen::Within(areas) = &known.seen {
+            known.watched.extend(areas);
+        }
         let is_hidden = |window: &Rect| window.intersection(&known.watched[0]).is_some();
         if is_behind || front.all.iter().any(is_hidden) {
             let mut shown = vec![page.frame];
@@ -517,9 +521,12 @@ impl Checks {
         self.found.insert(piece.element.clone(), found);
     }
 
-    /// Checks a text when something else shows at one of its ends. The page can have scrolled it
-    /// under another part of itself, such as a bar at the top. Then the text shows nowhere else in the
-    /// page. Returns the areas that it can be in, or `None` when that is anywhere.
+    /// Checks a text when something else shows at one of its ends. Returns the areas that it can be
+    /// in, or `None` when that is anywhere.
+    ///
+    /// When the page shows the text itself at its other end, it is near there, whatever is in front
+    /// of the rest of it. Something can slide off a text that no reading saw before, and nothing else
+    /// says where that is.
     fn behind(
         &mut self,
         page: &Page,
@@ -528,6 +535,35 @@ impl Checks {
         front: Front,
         limits: Limits,
     ) -> Option<Vec<Rect>> {
+        let asked = other.point;
+        let mut shows = None;
+        if let Some(areas) = self.behind_bar(page, piece, other, front, limits, &mut shows) {
+            return Some(areas);
+        }
+        // Once more, because the page can have moved it meanwhile.
+        let point = shows?;
+        let shown = self.shown_at(page, &piece.element, point, limits);
+        if !matches!(shown, Ok(Some(Shown::Itself))) {
+            return None;
+        }
+        let area = scrolled::around(point, &piece.whole?).intersection(&page.frame)?;
+        let now = notices(page, asked, 0, limits, || piece.follow(limits));
+        (now == Now::Same).then(|| vec![area])
+    }
+
+    /// The same for a text that the page has scrolled under another part of itself, such as a bar at
+    /// the top. Then the text shows nowhere else in the page. `shows` becomes the point where the
+    /// page shows the text, if it does at one end.
+    fn behind_bar(
+        &mut self,
+        page: &Page,
+        piece: &mut Piece,
+        other: InFront,
+        front: Front,
+        limits: Limits,
+        shows: &mut Option<Point>,
+    ) -> Option<Vec<Rect>> {
+        *shows = other.there;
         let before = self.behind.remove(&piece.element);
         let around = around(&piece.element, limits).ok()?;
         let bar = self.bar_over(page, piece, &around, other.shown, limits)?;
@@ -544,7 +580,10 @@ impl Checks {
             });
             let shown = end.map(|end| self.shown_at(page, &piece.element, end, limits));
             match shown {
-                Some(Ok(Some(Shown::Itself))) => there = end,
+                Some(Ok(Some(Shown::Itself))) => {
+                    there = end;
+                    *shows = end;
+                }
                 Some(Ok(Some(Shown::Other(shown)))) => {
                     last = Some(self.bar_over(page, piece, &around, shown, limits)?);
                 }
