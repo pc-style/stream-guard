@@ -190,7 +190,8 @@ impl Filler {
         // Later the page can show something else altogether. These pictures are large, too.
         self.good.retain(|window, good| {
             let since = self.kept.get(window).copied().unwrap_or(frame.captured);
-            since.saturating_duration_since(good.frame.captured) < LONGEST
+            let is_brief = frame.captured.saturating_duration_since(since) < LONGEST;
+            is_brief && since.saturating_duration_since(good.frame.captured) < LONGEST
         });
         for (window, area) in keeps {
             let seen = self.seen.clone().expect(HAS_LAST);
@@ -1454,6 +1455,9 @@ mod tests {
             let below = (128..SIZE.1).flat_map(|y| (0..SIZE.0).map(move |x| (x, y)));
             let differs = |(x, y): &(usize, usize)| at(&frame, *x, *y) != pixel(kept, *x, *y);
             assert_eq!(below.filter(differs).count(), 0, "after {after} ms");
+            // Nothing is kept for longer than it can be used.
+            step(after + 3100, 4, vec![cover(ALL)]);
+            assert!(filler.good.is_empty(), "after {after} ms");
         }
     }
 
