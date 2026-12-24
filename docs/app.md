@@ -13,9 +13,9 @@ The small picture at the top left is what **Record** saves. The [PII Guard sourc
 
 **It does nothing in OBS.** While you stream, switch to a scene without your screen first. To go back:
 
-1. Close what was private, then open something harmless in the same place, such as an empty page.
+1. Close what was private. Then type a harmless word in the same place, and a different one each time you do this.
 2. Turn on **Studio Mode** in OBS and choose the scene with your screen.
-3. Wait until its preview shows the harmless page, and nothing private anywhere. The preview is late too, so before that, what was private can still be on its way.
+3. Wait until its preview shows that word, and nothing private anywhere. The preview is late too, so before you see the word, what was private can still be on its way.
 4. Go live with that scene.
 
 ## Record
