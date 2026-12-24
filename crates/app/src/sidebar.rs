@@ -29,7 +29,7 @@ const CONTENT: f32 = WIDTH - 2.0 * EDGE - 1.0;
 
 const DELAYS: [u32; 5] = [1000, 2000, 3000, 5000, 10_000];
 
-const SETUP_PAGE: &str = "https://stream-guard.pcstyle.dev/obs";
+const SETUP_PAGE: &str = "https://stream-guard.pcstyle.dev/docs/obs/";
 
 pub fn show(app: &mut App, ui: &mut Ui, view: &View, around: &Around, saved: &Saved) {
     let p = palette(ui);
