@@ -214,6 +214,8 @@ struct Entry {
     paths: Vec<Cover>,
     /// Places where a secret turned up without having scrolled there.
     arrivals: Vec<Cover>,
+    /// Secrets that turned up because someone typed on or shortened one that was covered before.
+    retyped: Vec<Cover>,
     /// One cover of each window in which secrets may have been anywhere since the reading before.
     unsure: Vec<Cover>,
 }
@@ -253,6 +255,7 @@ impl Timeline {
             moved: set.moved,
             paths: Vec::new(),
             arrivals: Vec::new(),
+            retyped: Vec::new(),
             unsure: Vec::new(),
         };
         // The first reading has nothing to be compared with, and no frame before it is checked.
@@ -342,9 +345,16 @@ impl Timeline {
                 // The system itself says where windows are, without that wait.
                 let paths = reading.paths.iter().filter(|c| !is_window(c));
                 covers.extend(paths.filter(|c| self.has(after, c)).cloned());
+            }
+            if i > after {
                 covers.extend_from_slice(&reading.arrivals);
-            } else {
-                covers.extend_from_slice(&reading.arrivals);
+                // Its end can have been deleted and typed again, and no reading may have seen it
+                // before that.
+                let was_there = |c: &&Cover| {
+                    let mut old = self.readings[before].covers.iter();
+                    old.any(|old| old.window == c.window && !is_window(old) && is_edited(old, c))
+                };
+                covers.extend(reading.retyped.iter().filter(was_there).cloned());
             }
         }
         self.carry_along(&mut covers, before..=last, captured, true);
@@ -828,11 +838,14 @@ impl Entry {
                     } else {
                         unseen_paths(cover, &gone, came_from, moved(cover), dragged, room(cover))
                     };
-                    // Typed on or shortened where the reading before covered the rest, so no part of
-                    // it was visible before.
+                    // Typed on or shortened where the reading before covered the rest, so its
+                    // beginning wasn't visible before.
                     let was_covered = |old: &&Cover| edited.contains(*old) && is_edited(old, cover);
-                    let typed_on = edited.contains(cover) && gone.iter().any(was_covered);
-                    (paths, !typed_on)
+                    let is_retyped = edited.contains(cover) && gone.iter().any(was_covered);
+                    if is_retyped {
+                        self.retyped.push(cover.clone());
+                    }
+                    (paths, !is_retyped)
                 }
             };
             self.paths.extend(paths.into_iter().map(|rect| Cover {
@@ -2537,6 +2550,43 @@ mod tests {
             assert!(!touches(&covers, typed_on), "{at}");
         }
         assert!(hides(&rects(&timeline, zero + ms(2000)), long.rect));
+    }
+
+    /// The end of an address is deleted right after a frame and typed again later. No reading saw it
+    /// before that.
+    #[test]
+    fn what_was_deleted_and_typed_again_is_covered_before_that() {
+        let room = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let short = wide_secret(1, 50.0, 100.0, 40.0);
+        let long = wide_secret(2, 50.0, 100.0, 60.0);
+        let zero = Instant::now();
+        // The first reading that knows all places in the frame starts at 1550.
+        for again in [1300, 1700] {
+            let mut timeline = Timeline::new();
+            for started in (0..=3000).step_by(50) {
+                let covers = if started < again { &short } else { &long };
+                let edited = match started == again {
+                    true => vec![short.clone(), long.clone()],
+                    false => Vec::new(),
+                };
+                timeline.push(CoverSet {
+                    started: zero + ms(started),
+                    asked: zero + ms(started),
+                    finished: zero + ms(started + 10),
+                    windows: vec![seen(1, room)],
+                    covers: vec![covers.clone()],
+                    out_of_view: Vec::new(),
+                    edited,
+                    moved: Vec::new(),
+                    vague: Vec::new(),
+                });
+            }
+            let covers = rects(&timeline, zero + ms(1000));
+            assert!(hides(&covers, long.rect), "typed again at {again}");
+            // It may not have been there, so what looks as before still shows.
+            let located = timeline.located(zero + ms(1000));
+            assert!(located.iter().all(|c| c.rect == short.rect), "{again}");
+        }
     }
 
     /// The address is also in the page's header, so its key is nothing new. It is first found in
