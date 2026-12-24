@@ -2,6 +2,11 @@
 
 Notable changes are documented here.
 
+## 2.0.5
+
+- When you drag a row or a card with a secret, one cover can now move along with the secret. Before, blocks of the page around it were covered too.
+- Covers have fewer corners and jump less while a page scrolls.
+
 ## 2.0.4
 
 - While you scroll fast, viewers see the page scroll instead of a grey window. When it goes by too fast for that, the window keeps its last picture for up to three seconds.

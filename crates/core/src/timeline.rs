@@ -203,25 +203,45 @@ impl Timeline {
         Verdict::Checked(without_repeats(covers))
     }
 
-    /// The covers of a checked frame that readings right around it found in their place. The others
-    /// are for where a secret may have been.
+    /// The covers of a checked frame that are where a reading found a secret which may be there in the
+    /// frame. The others are for where one may have been.
     pub fn located(&self, captured: Instant) -> Vec<Cover> {
-        let after = |r: &Entry| r.started >= captured + TEXT_BEHIND;
-        let after = self.readings.iter().position(after);
-        let (Some(before), Some(after)) = (self.first_needed(captured), after) else {
+        let first_from = |time| self.readings.iter().position(|r| r.started >= time);
+        let is_checked = first_from(captured + TEXT_BEHIND).is_some();
+        let Some(before) = self.first_needed(captured).filter(|_| is_checked) else {
             return Vec::new();
         };
-        let near = self.readings.range(before..=after).map(|r| (r, &r.covers));
-        let later = self.readings.range(before + 1..).map(|r| (r, &r.arrivals));
-        let located = near.chain(later).flat_map(|(reading, covers)| {
-            // As wide as the window means that the app doesn't know where in there it is.
-            let is_place = |c: &&Cover| {
-                let window = frame_of(&reading.windows, c.window);
-                !is_window(c) && window.is_none_or(|window| c.rect.w < window.w)
-            };
-            covers.iter().filter(is_place)
-        });
+        // Places can be later than the text, so a reading after the frame may still have an old one.
+        let settled = first_from(captured + PLACES_BEHIND).unwrap_or(self.readings.len() - 1);
+        let near = self.readings.range(before..=settled);
+        let near = near.flat_map(|r| &r.covers);
+        let later = self.readings.range(before + 1..).flat_map(|r| &r.arrivals);
+        let located = near.chain(later).filter(|cover| !cover.anywhere);
         without_repeats(located.cloned().collect())
+    }
+
+    /// The secrets that didn't move around `captured`: the last reading before it and the first one
+    /// after it have them in the same places, and none that is near enough to matter has them
+    /// anywhere else.
+    pub fn resting(&self, captured: Instant) -> Vec<Cover> {
+        let before = self.readings.iter().rfind(|r| r.finished <= captured);
+        let after = self.readings.iter().find(|r| r.started >= captured);
+        let (Some(before), Some(after)) = (before, after) else {
+            return Vec::new();
+        };
+        let located = self.located(captured);
+        let places = |covers: &[Cover], cover: &Cover| -> Vec<Rect> {
+            let same = |c: &&Cover| (c.window, c.key) == (cover.window, cover.key);
+            covers.iter().filter(same).map(|c| c.rect).collect()
+        };
+        let rests = |c: &&Cover| {
+            let known = places(&after.covers, c);
+            let near = places(&located, c);
+            places(&before.covers, c) == known
+                && near.iter().all(|place| known.contains(place))
+                && known.iter().all(|place| near.contains(place))
+        };
+        after.covers.iter().filter(rests).cloned().collect()
     }
 
     /// Whether a reading has begun so long after a frame captured at `captured` that it knows all
@@ -1068,7 +1088,8 @@ fn is_window(cover: &Cover) -> bool {
     matches!(cover.reason, CoverReason::Window(_))
 }
 
-/// Leaves out covers that lie inside another cover for the same thing.
+/// Leaves out covers that lie inside another cover for the same thing. A known place stays when it
+/// is inside of an unknown one.
 fn without_repeats(mut covers: Vec<Cover>) -> Vec<Cover> {
     let area = |cover: &Cover| cover.rect.w * cover.rect.h;
     covers.sort_by(|a, b| a.key.cmp(&b.key).then(area(b).total_cmp(&area(a))));
@@ -1078,7 +1099,7 @@ fn without_repeats(mut covers: Vec<Cover>) -> Vec<Cover> {
             .iter()
             .rev()
             .take_while(|k| k.key == cover.key)
-            .any(|k| k.rect.holds(&cover.rect));
+            .any(|k| k.rect.holds(&cover.rect) && (cover.anywhere || !k.anywhere));
         if !repeated {
             kept.push(cover);
         }
@@ -1183,6 +1204,15 @@ mod tests {
             app: "Example".into(),
             key,
             element: None,
+            anywhere: false,
+        }
+    }
+
+    fn anywhere(key: u64, room: Rect) -> Cover {
+        Cover {
+            rect: room,
+            anywhere: true,
+            ..secret(key, 0.0, 0.0)
         }
     }
 
@@ -1194,6 +1224,7 @@ mod tests {
             app: "Example".into(),
             key,
             element: None,
+            anywhere: true,
         }
     }
 
@@ -1680,31 +1711,71 @@ mod tests {
 
     /// The window moves with what is in it.
     #[test]
-    fn only_the_places_right_before_and_after_a_frame_are_located() {
+    fn only_the_places_around_a_frame_are_located() {
         let room = Rect::new(0.0, 0.0, 800.0, 600.0);
         let [a, b, c] = [100.0, 200.0, 300.0].map(|y| [secret(1, 50.0, y)]);
-        let whole = [wide_secret(1, 0.0, 400.0, 800.0)];
+        // One copy of it can be anywhere in the window, and another one is somewhere in that place.
+        let other = secret(1, 50.0, 500.0);
+        let both = [anywhere(1, room), other.clone()];
         let zero = Instant::now();
         let readings: [(u64, u64, &[Cover]); 4] = [
             (0, 10, &a),
             (1000, 1010, &b),
             (2000, 2010, &c),
-            (3000, 3010, &whole),
+            (3000, 3010, &both),
         ];
         let timeline = timeline_with(zero, &[seen(1, room)], &readings);
         let located = |at| -> Vec<Rect> {
             let located = timeline.located(zero + ms(at));
             located.iter().map(|c| c.rect).collect()
         };
-        assert_eq!(located(500), [a[0].rect, b[0].rect]);
-        assert_eq!(located(1500), [b[0].rect, c[0].rect]);
-        // As wide as the window, so it can be anywhere in there.
-        assert_eq!(located(2500), [c[0].rect]);
+        assert_eq!(located(400), [a[0].rect, b[0].rect]);
+        assert_eq!(located(1400), [b[0].rect, c[0].rect]);
+        // The reading at 1000 can still have an old place.
+        assert_eq!(located(500), [a[0].rect, b[0].rect, c[0].rect]);
+        assert_eq!(located(2400), [c[0].rect, other.rect]);
         // Everything on the way is covered all the same.
         assert!(hides(
             &rects(&timeline, zero + ms(500)),
             a[0].rect.hull(&b[0].rect)
         ));
+    }
+
+    #[test]
+    fn a_secret_rests_when_the_readings_around_a_frame_agree_on_all_its_places() {
+        let room = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let still = secret(1, 50.0, 100.0);
+        let (from, to) = (secret(2, 50.0, 200.0), secret(2, 50.0, 230.0));
+        let copies = [secret(3, 50.0, 300.0), secret(3, 50.0, 400.0)];
+        let whole = anywhere(4, room);
+        let [one, two] = copies.clone();
+        let zero = Instant::now();
+        let first = [still.clone(), from, one.clone(), whole.clone()];
+        let second = [still.clone(), to.clone(), one.clone(), two.clone(), whole];
+        let readings: [(u64, u64, &[Cover]); 3] = [
+            (0, 10, &first),
+            (1000, 1010, &second),
+            (2000, 2010, &second),
+        ];
+        let timeline = timeline_with(zero, &[seen(1, room)], &readings);
+        let resting = |at| timeline.resting(zero + ms(at));
+        // One moved, one has a second place, and one can be anywhere in the window.
+        assert_eq!(resting(500), slice::from_ref(&still));
+        assert_eq!(resting(1500), [still, to, one, two]);
+        // Nothing says yet that they stayed there.
+        assert!(resting(2500).is_empty());
+
+        // An app can be late to say that something has moved, so the next reading matters as well.
+        let moved = [secret(1, 50.0, 130.0)];
+        let first = [secret(1, 50.0, 100.0)];
+        let readings: [(u64, u64, &[Cover]); 4] = [
+            (0, 10, &first),
+            (200, 210, &first),
+            (300, 310, &moved),
+            (1000, 1010, &moved),
+        ];
+        let timeline = timeline_with(zero, &[seen(1, room)], &readings);
+        assert!(timeline.resting(zero + ms(120)).is_empty());
     }
 
     /// Without a reading that knows where behind the bar the secret is.

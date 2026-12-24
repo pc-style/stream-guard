@@ -170,6 +170,7 @@ mod tests {
             window: 0,
             key: 0,
             element: None,
+            anywhere: true,
         }
     }
 

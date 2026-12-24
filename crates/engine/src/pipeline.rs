@@ -9,8 +9,8 @@ use std::{
 };
 
 use pii_guard_core::{
-    Config, Cover, CoverReason, CoverSet, DelayBuffer, Filler, Frame, HeldFrame, OnSecret,
-    ReadError, ReadRequest, Rect, SeenWindow, Timeline, Verdict, paint_all, paint_covers,
+    Ahead, Config, Cover, CoverReason, CoverSet, DelayBuffer, Filler, Frame, OnSecret, ReadError,
+    ReadRequest, Rect, SeenWindow, Timeline, Verdict, paint_all, paint_covers,
 };
 
 use crate::{CaptureError, Display, Output, State, Why, reading::longest_pause};
@@ -234,6 +234,7 @@ impl Pipeline {
             if let State::Protected { covers } = &mut state {
                 (*covers, doubtful) = self.sort(frame.captured, mem::take(covers));
             }
+            let resting = self.resting(frame.captured);
             let ahead = (!doubtful.is_empty()).then(|| self.look_ahead(frame.captured));
             return Some(Next {
                 starts,
@@ -241,6 +242,7 @@ impl Pipeline {
                 state,
                 windows,
                 doubtful,
+                resting,
                 ahead: ahead.flatten(),
             });
         }
@@ -313,7 +315,7 @@ impl Pipeline {
     /// Finds the later frame that shows the most, and its covers. Only frames count in which the
     /// place of everything is known by now. A secret can still turn up of which the beginning shows
     /// there already.
-    fn look_ahead(&mut self, captured: Instant) -> Option<(HeldFrame, Vec<Cover>)> {
+    fn look_ahead(&mut self, captured: Instant) -> Option<Ahead> {
         let last = self.looked_at.back().map_or(captured, |(time, _)| *time);
         let latest = captured + AHEAD;
         let new = self.buffer.times();
@@ -332,9 +334,22 @@ impl Pipeline {
         let near = self.looked_at.iter().filter(|(time, _)| *time <= latest);
         let &(time, _) = near.min_by(|a, b| a.1.total_cmp(&b.1))?;
         match self.verdict(time) {
-            Verdict::Checked(covers) => Some((self.buffer.peek(time)?, covers)),
+            Verdict::Checked(covers) => Some(Ahead {
+                held: self.buffer.peek(time)?,
+                covers,
+                resting: self.resting(time),
+            }),
             Verdict::Unchecked => None,
         }
+    }
+
+    /// The secrets of which all places in a frame are known, whenever during its exposure it was
+    /// copied.
+    fn resting(&self, captured: Instant) -> Vec<Cover> {
+        let last = self.timeline.resting(captured + EXPOSURE);
+        let mut first = self.timeline.resting(captured);
+        first.retain(|cover| last.contains(cover));
+        first
     }
 
     /// What to cover in a frame, whenever during its exposure it was copied.
@@ -402,6 +417,7 @@ impl Pipeline {
             state,
             windows: Vec::new(),
             doubtful: Vec::new(),
+            resting: Vec::new(),
             ahead: None,
         }
     }
@@ -417,8 +433,9 @@ pub(crate) struct Next {
     windows: Vec<SeenWindow>,
     /// Places that have to be covered unless the filler finds out what is there.
     doubtful: Vec<Cover>,
-    /// A later frame and its covers, for the filler.
-    ahead: Option<(HeldFrame, Vec<Cover>)>,
+    resting: Vec<Cover>,
+    /// A later frame, for the filler.
+    ahead: Option<Ahead>,
 }
 
 impl Next {
@@ -430,6 +447,7 @@ impl Next {
             mut state,
             windows,
             doubtful,
+            resting,
             ahead,
         } = self;
         if starts {
@@ -437,7 +455,14 @@ impl Next {
         }
         match &mut state {
             State::Protected { covers } => {
-                *covers = filler.fill(&mut frame, mem::take(covers), doubtful, ahead, &windows);
+                *covers = filler.fill(
+                    &mut frame,
+                    mem::take(covers),
+                    doubtful,
+                    &resting,
+                    ahead,
+                    &windows,
+                );
                 paint_covers(&mut frame, covers);
                 filler.show(&frame, covers);
             }

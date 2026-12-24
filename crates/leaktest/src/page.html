@@ -141,20 +141,37 @@ function inView(element, [left, top, width, height]) {
   return element.contains(front);
 }
 
+/** What is left of a stretch without the smaller part next to an edge. */
+function larger(from, to, edge) {
+  if (to < edge - 1 || from > edge + 1) return [from, to];
+  return edge - from > to - edge ? [from, edge - 1] : [edge + 1, to];
+}
+
 /**
- * The part of a letter that is well inside the page and not behind a bar, and the larger one when the
- * edge of something see-through goes across it. Those edges pass for a part of a letter.
+ * The part of a letter that is well inside the page and not behind a bar or a dragged row, and the
+ * larger one when the edge of something see-through goes across it. Those edges pass for a part of a
+ * letter.
  */
-function plain({ left, top, right, bottom }) {
+function plain(element, { left, top, right, bottom }) {
   const EDGE = 4;
   [left, top] = [Math.max(left, EDGE), Math.max(top, EDGE)];
   [right, bottom] = [Math.min(right, innerWidth - EDGE), Math.min(bottom, innerHeight - EDGE)];
   for (const bar of document.querySelectorAll('.bar')) {
     const edges = bar.getBoundingClientRect();
-    if (right <= edges.left || left > edges.right + 1 || top > edges.bottom + 1) continue;
+    if (right < edges.left - 1 || left > edges.right + 1 || top > edges.bottom + 1) continue;
     if (bar.matches('.column')) left = edges.right + 1;
-    else if (!bar.matches('.clear') || bottom - edges.bottom > edges.bottom - top) top = edges.bottom + 1;
-    else bottom = Math.min(bottom, edges.bottom - 1);
+    else if (!bar.matches('.clear')) top = edges.bottom + 1;
+    else {
+      [top, bottom] = larger(top, bottom, edges.bottom);
+      for (const edge of [edges.left, edges.right]) [left, right] = larger(left, right, edge);
+    }
+  }
+  for (const row of document.querySelectorAll('.row.ghost')) {
+    const edges = row.getBoundingClientRect();
+    if (row.contains(element) || right <= edges.left || left >= edges.right) continue;
+    if (top > edges.bottom + 1 || bottom < edges.top - 1) continue;
+    if (bottom - edges.bottom > edges.top - top) top = edges.bottom + 1;
+    else bottom = edges.top - 1;
   }
   return [left, top, right - left, bottom - top].map(v => Math.round(v * 100) / 100);
 }
@@ -184,7 +201,7 @@ let last = '';
 /** Runs after everything else in a browser frame, so the marker and the report match its picture. */
 function observe() {
   const found = secrets.map(({ element, letters }) => letters(element).map(box => {
-    const part = plain(box);
+    const part = plain(element, box);
     return inView(element, part) ? part : null;
   }));
   const now = JSON.stringify(found);
@@ -447,6 +464,47 @@ const scenes = {
       other.style.transform = `translateY(${Math.round(-down * easeOut(t))}px)`;
     });
     await sleep(3000);
+  },
+
+  /** Someone drags a row through a list. The others make room, and take their new places when it drops. */
+  async 'row dragged through a list'() {
+    const row = (...parts) => el('div', { className: 'row' }, ...parts);
+    const rows = [
+      row('Water the plants'),
+      row('Write to ', hidden(SECRET.email2), ' about the hall'),
+      row('Bring the chairs back to the hall'),
+      row('Call ', hidden(SECRET.phone), ' before noon'),
+      row('Paint the shelf in the kitchen'),
+      row('Order rye bread for Friday'),
+      row('Return the books'),
+    ];
+    show(title('This week'), ...rows, prose(0), prose(1));
+    await sleep(1200);
+    const [from, own] = [1, rows[1]];
+    const step = rows[2].offsetTop - own.offsetTop;
+    const shifts = rows.map(() => 0);
+    let y = 0;
+    own.classList.add('ghost');
+    const drag = async (ms, to) => {
+      const start = y;
+      await animate(ms, t => {
+        y = start + (to * step - start) * (t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) ** 2);
+        rows.forEach((row, i) => {
+          const goal = i > from && i <= from + Math.round(y / step) ? -step : 0;
+          shifts[i] += Math.max(-8, Math.min(8, goal - shifts[i]));
+          const shift = i === from ? Math.round(y) : shifts[i];
+          row.style.transform = shift ? `translateY(${shift}px)` : '';
+        });
+      });
+    };
+    await drag(1000, 4);
+    await drag(500, 4);
+    await drag(700, 2);
+    await drag(400, 2);
+    own.classList.remove('ghost');
+    for (const row of rows) row.style.transform = '';
+    rows[3].after(own);
+    await sleep(2000);
   },
 
   /** Dragging a row to the top scrolls the page. The row stays with the mouse, which goes through it. */
@@ -738,7 +796,7 @@ if (params.has('frame')) {
   stage.style.cssText = 'margin:0;padding:20px';
   show(el('p', {}, 'Write to ', hidden(SECRET.email3)), el('p', {}, 'Card ', hidden(SECRET.card2)));
   new ResizeObserver(() => {
-    parent.postMessage(secrets.flatMap(({ element }) => textLetters(element).map(plain)), '*');
+    parent.postMessage(secrets.flatMap(({ element }) => textLetters(element).map(box => plain(element, box))), '*');
   }).observe(stage);
 } else if (tab === 1) {
   wipe();

@@ -144,12 +144,11 @@ impl TextReader for Reader {
     }
 
     fn locate(&mut self, run: RunId, range: Range<usize>) -> Option<Vec<Rect>> {
-        let bytes = range.len();
         let found = self.ask_for_place(run, range);
         // It was in view when it was read.
         let found = found.filter(|places| !places.is_empty());
         match self.movable.get(&run) {
-            Some(&window) => Some(runs::all_over(window, found, bytes)),
+            Some(&window) => Some(runs::all_over(window, found)),
             None => found,
         }
     }
@@ -234,7 +233,7 @@ impl Reader {
             Err(why) => Content::Unreadable(why),
             Ok(text) => match self.doubt(&window, &text) {
                 Some(why) => Content::Unreadable(why),
-                None => Content::Text(self.number(window.key, text)),
+                None => Content::Text(self.number(&window, text)),
             },
         };
         WindowReading {
@@ -263,12 +262,12 @@ impl Reader {
         }
     }
 
-    fn number(&mut self, window: Key, text: WindowText) -> Vec<Run> {
-        self.runs.push((self.next_run, window));
+    fn number(&mut self, window: &Window, text: WindowText) -> Vec<Run> {
+        self.runs.push((self.next_run, window.key));
         let runs = (self.next_run..).zip(text.pieces).map(|(id, piece)| {
             let id = RunId(id);
             if piece.may_have_moved {
-                self.movable.insert(id, text.frame);
+                self.movable.insert(id, text.frame.hull(&window.frame));
             }
             Run {
                 id,

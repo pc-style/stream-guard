@@ -166,21 +166,11 @@ pub(super) fn pieces(
     pieces
 }
 
-/// Rectangles that cover all of `window`, for a text that may have moved since it was at `found`.
-///
-/// The scanner compares the first and the last rectangle with those of the texts around this one,
-/// to tell which belong together. So those two stay where the text was. It also ignores places
-/// that are too narrow for a text of `bytes`, however large they are. The strip is flat enough to
-/// pass.
-pub(super) fn all_over(window: Rect, found: Option<Vec<Rect>>, bytes: usize) -> Vec<Rect> {
-    let found = found.unwrap_or_default();
-    let strip = Rect {
-        h: window.h.min(10.0 * window.w / bytes as f64),
-        ..window
-    };
-    let first = found.first().copied().unwrap_or(window);
-    let last = found.last().copied().unwrap_or(window);
-    vec![first, window, strip, last]
+/// The places of a text that was `found` there and may have moved to anywhere in `window` since.
+pub(super) fn all_over(window: Rect, found: Option<Vec<Rect>>) -> Vec<Rect> {
+    let mut places = found.unwrap_or_default();
+    places.push(window);
+    places
 }
 
 /// How much text the window's pages hold, or `None` when it has no page. Zero when any large page
@@ -668,9 +658,9 @@ mod tests {
             }],
         };
         let detector = Detector::new(&Secret::ALL.into_iter().collect(), &[]);
-        let mut locate = |RunId(id): RunId, range: std::ops::Range<usize>| {
+        let mut locate = |RunId(id): RunId, _| {
             let place = is_found.then(|| vec![texts[id as usize].1]);
-            Some(all_over(window, place, range.len()))
+            Some(all_over(window, place))
         };
         let mut scanner = Scanner::new();
         scanner.scan(&reading, &detector, &mut locate).covers
