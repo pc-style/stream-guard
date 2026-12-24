@@ -1,0 +1,8 @@
+/* The colours of ../public/style.css */
+:root {
+  --blume-foreground: #171b21;
+  --blume-muted: #eceff3;
+  --blume-muted-foreground: #5c6470;
+  --blume-border: #e3e6ea;
+  --blume-code-background: #fff;
+}

@@ -1,6 +1,13 @@
-# PII Guard in OBS
+---
+title: PII Guard in OBS
+description: Add PII Guard to OBS, check that it covers your private text, and match your sound and camera.
+sidebar:
+  label: OBS
+---
 
 This adds a source called **PII Guard** to OBS. It shows your screen a moment late, with private text covered. The PII Guard app doesn't have to be open.
+
+<video controls preload="none" playsinline poster="https://stream-guard.pcstyle.dev/video/obs.jpg" src="https://stream-guard.pcstyle.dev/video/obs.mp4" aria-label="Setting up PII Guard in OBS" style="width:100%;aspect-ratio:16/9"></video>
 
 You need OBS 30.2 or newer on macOS, Windows (x64), or Linux (x64) with an X11 session.
 
