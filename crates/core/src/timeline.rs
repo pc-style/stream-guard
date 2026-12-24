@@ -511,6 +511,7 @@ impl Timeline {
         }
         let mut frames: Vec<Rect> = Vec::new();
         let mut step: f64 = 0.0;
+        let mut last: Option<Rect> = None;
         for (_, _, places) in near {
             let (_, frame) = places.iter().find(|(window, _)| *window == id)?;
             // What is anchored elsewhere than the top left moves differently when it gets another size.
@@ -519,7 +520,7 @@ impl Timeline {
             if !frame.is_usable() || frames.first().is_some_and(other_size) {
                 return None;
             }
-            if let Some(last) = frames.last() {
+            if let Some(last) = last.replace(*frame) {
                 step = step
                     .max((frame.x - last.x).abs())
                     .max((frame.y - last.y).abs());
@@ -3040,5 +3041,21 @@ mod tests {
         });
         let covers = rects(&turned, zero + ms(300));
         assert!(hides(&covers, Rect::new(300.0, 100.0, 130.0, 16.0)));
+        // It is shaken. The longest step starts where it had been before.
+        let shaken = dragged(zero, |t| {
+            let x = match t {
+                290 | 300 => 200.0,
+                295 => 250.0,
+                305 => 300.0,
+                310 => 280.0,
+                315 => 260.0,
+                320 => 240.0,
+                _ => x(t),
+            };
+            Some(Rect::new(x, 0.0, 800.0, 600.0))
+        });
+        // The furthest place noted ends at 1100.
+        let covers = rects(&shaken, zero + ms(300));
+        assert!(hides(&covers, Rect::new(1100.0, 300.0, 95.0, 16.0)));
     }
 }

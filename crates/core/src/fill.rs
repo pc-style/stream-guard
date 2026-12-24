@@ -187,17 +187,17 @@ impl Filler {
             covers.iter().cloned().chain(left).collect::<Vec<Cover>>()
         };
         let (mut covers, mut needed) = (with(left), with(needed));
+        // Later the page can show something else altogether. These pictures are large, too.
+        self.good.retain(|window, good| {
+            let since = self.kept.get(window).copied().unwrap_or(frame.captured);
+            since.saturating_duration_since(good.frame.captured) < LONGEST
+        });
         for (window, area) in keeps {
             let seen = self.seen.clone().expect(HAS_LAST);
             let good = self
                 .good
                 .get(&window)
-                .filter(|good| good.frame.is_like(frame))
-                // By then the page can show something else altogether.
-                .filter(|good| {
-                    let since = self.kept.get(&window).copied().unwrap_or(frame.captured);
-                    since.saturating_duration_since(good.frame.captured) < LONGEST
-                });
+                .filter(|good| good.frame.is_like(frame));
             let last = good.cloned().unwrap_or(seen);
             self.show_again(frame, &last, &area);
             covers = covers_again(frame, &last, &area, covers);
