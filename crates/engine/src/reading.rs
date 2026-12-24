@@ -126,7 +126,10 @@ fn read_until_failure(
         // Not since `set.started`. A reader that takes over an earlier answer goes back to when it
         // got that.
         pause = began.elapsed().clamp(PAUSE.0, longest_pause(delay));
-        shared.lock().reading(job.rules, set);
+        let places = reader.places();
+        let mut pipeline = shared.lock();
+        pipeline.places(places);
+        pipeline.reading(job.rules, set);
     }
 }
 

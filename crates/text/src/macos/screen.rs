@@ -108,24 +108,47 @@ pub(super) fn windows(display: &Rect, skip_own: bool) -> Option<(Vec<Window>, Ve
     Some((windows, own))
 }
 
+/// Where a window is now. `None` when it is gone or the window server doesn't answer.
+pub(super) fn frame_of(id: u32) -> Option<Rect> {
+    let frames = places(CGWindowListOption::OptionIncludingWindow, id)?;
+    frames
+        .into_iter()
+        .find(|place| place.0 == id)
+        .map(|place| place.1)
+}
+
+/// Where each window on the display is. Much quicker than [`windows`].
+pub(super) fn frames() -> Option<Vec<(u32, Rect)>> {
+    places(CGWindowListOption::OptionOnScreenOnly, kCGNullWindowID)
+}
+
+fn places(option: CGWindowListOption, id: u32) -> Option<Vec<(u32, Rect)>> {
+    let list = CGWindowListCopyWindowInfo(option, id)?;
+    // SAFETY: as in `windows`.
+    let list = unsafe { &*ptr::from_ref(&*list).cast::<objc2_core_foundation::CFArray<CFType>>() };
+    // SAFETY: a constant string.
+    let number = unsafe { kCGWindowNumber };
+    let place = |info: CFRetained<CFType>| {
+        let info = dictionary(&info)?;
+        Some((whole(info, number)?.try_into().ok()?, bounds(info)?))
+    };
+    Some(list.iter().filter_map(place).collect())
+}
+
 /// Reads one entry of the list, and how visible the window is.
 fn parse(info: &CFType) -> Option<(Window, f64)> {
     let info = dictionary(info)?;
     // SAFETY: these are constant strings.
-    let (number, pid, name, bounds, layer, alpha) = unsafe {
+    let (number, pid, name, layer, alpha) = unsafe {
         (
             kCGWindowNumber,
             kCGWindowOwnerPID,
             kCGWindowOwnerName,
-            kCGWindowBounds,
             kCGWindowLayer,
             kCGWindowAlpha,
         )
     };
-    let bounds = info.get(bounds)?;
-    let bounds = dictionary(&bounds)?;
-    let side = |name| float(bounds, &CFString::from_static_str(name));
-    let frame = Rect::new(side("X")?, side("Y")?, side("Width")?, side("Height")?);
+    let frame = bounds(info)?;
     let app = info
         .get(name)
         .and_then(|name| ax::text(&name).ok().flatten());
@@ -143,6 +166,19 @@ fn parse(info: &CFType) -> Option<(Window, f64)> {
     let alpha = float(info, alpha).unwrap_or(1.0);
     // Apps park windows of one point somewhere to keep them alive.
     (frame.w > 1.0 && frame.h > 1.0).then_some((window, alpha))
+}
+
+fn bounds(info: &CFDictionary<CFString, CFType>) -> Option<Rect> {
+    // SAFETY: a constant string.
+    let bounds = info.get(unsafe { kCGWindowBounds })?;
+    let bounds = dictionary(&bounds)?;
+    let side = |name| float(bounds, &CFString::from_static_str(name));
+    Some(Rect::new(
+        side("X")?,
+        side("Y")?,
+        side("Width")?,
+        side("Height")?,
+    ))
 }
 
 fn dictionary(value: &CFType) -> Option<&CFDictionary<CFString, CFType>> {

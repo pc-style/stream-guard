@@ -94,6 +94,19 @@ impl Piece {
         Some(rects)
     }
 
+    /// Where a part of the text sits now, as one rectangle that the app gives in a single answer.
+    /// For when its places change from one answer to the next, as while the window moves.
+    pub(super) fn locate_at_once(&self, range: Range<usize>, limits: Limits) -> Option<Rect> {
+        if self.origin == Origin::Name {
+            return None;
+        }
+        let wanted = self.text.get(range.clone())?;
+        let stops = utf16_stops(&self.text, range)?;
+        let (first, last) = (self.offset + stops.first()?, self.offset + stops.last()?);
+        let rect = self.element.bounds(first, last, limits).ok().flatten()?;
+        (rect.is_usable() && self.still_says(wanted, first, last, limits)).then_some(rect)
+    }
+
     /// Takes over where the element is now, because a page can scroll on after it was read.
     pub(super) fn follow(&mut self, limits: Limits) -> Now {
         let (Some(page), Some(whole)) = (&self.page, &mut self.whole) else {
