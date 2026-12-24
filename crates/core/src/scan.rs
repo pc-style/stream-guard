@@ -1066,7 +1066,7 @@ fn personal_label(label: &str) -> Option<Kind> {
         pesel card credit debit payment bank account login username user name your my the a an or \
         and enter type please new work home business personal contact billing recovery primary \
         confirm confirmation repeat again optional required adres twój podaj numer telefon \
-        telefonu komórka karty konta lub i";
+        telefonu komórka karty konta lub i to copy send cc bcc recipient recipients";
     let words = words(label);
     let has = |list: &str| words.iter().any(|word| is_one_of(list, word));
     let kind = if has("email emails mail") {
@@ -1079,6 +1079,9 @@ fn personal_label(label: &str) -> Option<Kind> {
         Kind::Pesel
     } else if has("card karty") && has("number no numer") {
         Kind::PaymentCard
+    } else if has("cc bcc recipient recipients") || (has("copy send") && has("to")) {
+        // Where an address goes, but not "To" alone, which can also be where a trip goes.
+        Kind::Email
     } else {
         return None;
     };
@@ -2109,11 +2112,15 @@ mod tests {
             ("E-mail address *", Kind::Email),
             ("Phone number", Kind::Phone),
             ("Card number", Kind::PaymentCard),
+            ("Copy to", Kind::Email),
+            ("Cc", Kind::Email),
         ] {
             let covers = covers(label, &["4", "42"]);
             assert_eq!(kinds(&covers), [CoverReason::Secret(kind)], "{label}");
         }
         assert_eq!(covers("Email subject", &["j", "jo"]), []);
+        // Also where a trip or a range of dates goes.
+        assert_eq!(covers("To", &["L", "Li"]), []);
         // Chosen rather than typed.
         assert_eq!(covers("Email", &["Weekly", "Never"]), []);
     }
