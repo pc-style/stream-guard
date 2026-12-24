@@ -129,11 +129,16 @@ function inputLetters(input) {
   return lineLetters(input.value, font, x, box.y + (box.height - height) / 2, height);
 }
 
+/** Where another window hides a part of the page. The page can't find that out itself. */
+let windowInFront = null;
+
 /** Whether nothing is in front of the middle of a part of a letter. */
 function inView(element, [left, top, width, height]) {
   if (width <= 0 || height <= 0) return false;
   const x = left + width / 2;
   const y = top + height / 2;
+  if (windowInFront && x >= windowInFront.left && x < windowInFront.right
+    && y >= windowInFront.top && y < windowInFront.bottom) return false;
   const front = document.elementsFromPoint(x, y).find(other => !other.matches('.clear'));
   // The page doesn't say where these show. The scene keeps everything else behind the first.
   if (element.closest('.ghost')) return true;
@@ -607,6 +612,51 @@ const scenes = {
     }
     await sleep(300);
     place(home);
+    await sleep(500);
+  },
+
+  /** Secrets that come into view from their first letter on: from behind a panel, as they unroll, and as they are written. */
+  async 'uncovered from left to right'() {
+    const row = (...parts) => el('div', { className: 'row', style: 'position:relative;overflow:hidden' }, ...parts);
+    const panel = el('div', { style: 'position:absolute;inset:0;background:#f7d774;padding:14px' }, 'A panel in front');
+    const roll = el('span', { style: 'display:inline-block;overflow:hidden;white-space:nowrap;vertical-align:bottom;width:0' },
+      hidden(SECRET.phone));
+    const written = hidden('');
+    show(title('From left to right'), row('Write to ', hidden(SECRET.email2), ' about the hall', panel),
+      row('Call ', roll), row('Card ', written), prose(0), prose(1));
+    await sleep(1500);
+    const { width } = panel.getBoundingClientRect();
+    await animate(1500, t => { panel.style.transform = `translateX(${Math.round(width * t)}px)`; });
+    await sleep(500);
+    await animate(1500, t => { roll.style.width = `${Math.round(roll.scrollWidth * t)}px`; });
+    await sleep(500);
+    for (const letter of SECRET.card) {
+      written.textContent += letter;
+      await sleep(70);
+    }
+    await sleep(1200);
+  },
+
+  /** Another window is dragged off some secrets, to the right. */
+  async 'window dragged off'() {
+    show(title('Behind a window'), prose(0), el('p', {}, 'Write to ', hidden(SECRET.email)),
+      el('p', {}, 'Call ', hidden(SECRET.phone)), el('p', {}, 'Card ', hidden(SECRET.card)), prose(1));
+    // Only the empty part of the window is in front of the secrets, because its own text passes for theirs.
+    const [x, y, width, height] = [Math.round(stage.getBoundingClientRect().left) - 20, 30, 440, 260];
+    const front = open('about:blank', 'front', `popup,width=${width},height=${height}`);
+    const place = x => {
+      front.moveTo(screenX + x, screenY + outerHeight - innerHeight + y);
+      windowInFront = new DOMRect(x, y, width, height);
+    };
+    // Flags for the size of the first window also count for this one, and a page that is completely
+    // behind another window stops.
+    front.resizeTo(width, height);
+    place(x);
+    await sleep(2000);
+    await animate(1800, t => place(Math.round(x + 480 * t)));
+    await sleep(1500);
+    front.close();
+    windowInFront = null;
     await sleep(500);
   },
 
