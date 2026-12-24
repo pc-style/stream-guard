@@ -192,7 +192,12 @@ impl Filler {
             let good = self
                 .good
                 .get(&window)
-                .filter(|good| good.frame.is_like(frame));
+                .filter(|good| good.frame.is_like(frame))
+                // By then the page can show something else altogether.
+                .filter(|good| {
+                    let since = self.kept.get(&window).copied().unwrap_or(frame.captured);
+                    since.saturating_duration_since(good.frame.captured) < LONGEST
+                });
             let last = good.cloned().unwrap_or(seen);
             self.show_again(frame, &last, &area);
             covers = covers_again(frame, &last, &area, covers);
@@ -1426,6 +1431,30 @@ mod tests {
         let frame = filled(&mut filler, frame, &left);
         let ink = (4..16).flat_map(|y| (0..192).map(move |x| (x, y)));
         assert!(ink.into_iter().all(|(x, y)| at(&frame, x, y)[3] == 0xFF));
+    }
+
+    #[test]
+    fn a_window_keeps_a_picture_with_few_covers_unless_that_is_old() {
+        let windows = [window(ALL)];
+        // About a sixth of the window can't be filled, which is not enough to keep a picture.
+        let strip = cover(Rect::new(0.0, 0.0, ALL.w, ALL.h / 6.0));
+        for (after, kept) in [(500, 1), (4000, 2)] {
+            let mut filler = Filler::default();
+            let now = Instant::now();
+            let mut step = |after: u64, text: usize, doubtful: Vec<Cover>| {
+                let mut frame = page(now + Duration::from_millis(after), text, 0);
+                let covers = filler.fill(&mut frame, Vec::new(), doubtful, &[], None, &windows);
+                paint_covers(&mut frame, &covers);
+                filler.show(&frame, &covers);
+                frame
+            };
+            step(0, 1, Vec::new());
+            step(after - 100, 2, vec![strip.clone()]);
+            let frame = step(after, 3, vec![cover(ALL)]);
+            let below = (128..SIZE.1).flat_map(|y| (0..SIZE.0).map(move |x| (x, y)));
+            let differs = |(x, y): &(usize, usize)| at(&frame, *x, *y) != pixel(kept, *x, *y);
+            assert_eq!(below.filter(differs).count(), 0, "after {after} ms");
+        }
     }
 
     #[test]
