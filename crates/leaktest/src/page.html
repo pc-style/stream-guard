@@ -362,13 +362,73 @@ async function makeRoom(role) {
   await sleep(2500);
 }
 
-async function type(target, text) {
+async function type(target, text, ms = 110) {
   target.focus();
   for (const key of text) {
     browser('Input.dispatchKeyEvent', { type: 'keyDown', key, text: key, unmodifiedText: key });
     browser('Input.dispatchKeyEvent', { type: 'keyUp', key });
-    await sleep(110);
+    await sleep(ms);
   }
+}
+
+/** Types into a text field, and waits until the browser has passed on every key. */
+async function typeAll(field, text, ms) {
+  await type(field, text, ms);
+  for (let i = 0; i < 80 && !field.value.slice(0, field.selectionStart).endsWith(text); i++) await sleep(25);
+}
+
+/** Edits the focused field at once, the way a paste, undo or delete key does. */
+const edit = (command, text) => document.execCommand(command, false, text);
+
+/** How much of a secret it takes to tell what it is: an address up to its `@`, five digits or a key's prefix. */
+const telling = value => (value.includes('@') ? value.indexOf('@') + 1
+  : /^[\d+]/.test(value) ? 6 : value.lastIndexOf('_') + 2);
+
+/**
+ * The letters of the secrets in a text field, as far as they are typed. Each of `field.marks` is a
+ * secret and the text right before it. A beginning that tells nothing counts only while the scene is
+ * typing the rest, which it says with `typing`.
+ */
+function typedLetters(field) {
+  return field.marks.flatMap(({ after, value, typing }) => {
+    const at = field.value.indexOf(after);
+    if (at < 0) return [];
+    const from = at + after.length;
+    let to = from;
+    while (to - from < value.length && field.value[to] === value[to - from]) to++;
+    return typing || to - from >= telling(value) ? fieldLetters(field, from, to) : [];
+  });
+}
+
+/** Types a secret that `mark` stands for, while the letters typed so far count. */
+async function typeSecret(field, mark, text, ms) {
+  mark.typing = true;
+  await typeAll(field, text, ms);
+  mark.typing = false;
+}
+
+/** Letters of a field without wrapped lines, by their place in its value. */
+function fieldLetters(field, from, to) {
+  const box = field.getBoundingClientRect();
+  const style = getComputedStyle(field);
+  const height = parseFloat(style.fontSize) * 1.3;
+  const left = box.x + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft) - field.scrollLeft;
+  const rows = parseFloat(style.lineHeight);
+  const top = field.tagName === 'TEXTAREA'
+    ? row => box.y + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop) - field.scrollTop
+      + row * rows + (rows - height) / 2
+    : () => box.y + (box.height - height) / 2;
+  measure.font = `${style.fontSize} ${style.fontFamily}`;
+  const text = field.value;
+  const letters = [];
+  for (let i = from; i < to; i++) {
+    if (!text[i].trim()) continue;
+    const start = text.lastIndexOf('\n', i - 1) + 1;
+    const row = text.slice(0, start).split('\n').length - 1;
+    const x = left + measure.measureText(text.slice(start, i)).width;
+    letters.push(new DOMRect(x, top(row), measure.measureText(text[i]).width, height));
+  }
+  return letters;
 }
 
 function codeLine(parts) {
@@ -588,6 +648,176 @@ const scenes = {
     await sleep(400);
     await type(note, SECRET.card2);
     await sleep(800);
+  },
+
+  /** Typing fast, with mistakes, pastes and undo, in a field and in a multi-line editor. */
+  async 'typing fast'() {
+    const look = 'display:block;width:640px;padding:9px 12px;border:1px solid #aaa49a;font-size:16px;line-height:24px';
+    const find = el('input', { type: 'text', id: 'find', autocomplete: 'off', spellcheck: false, className: 'mono', style: look });
+    const draft = el('textarea', { id: 'draft', spellcheck: false, wrap: 'off', rows: 6, className: 'mono', style: `${look};resize:none` });
+    find.marks = [{ after: '', value: SECRET.email3 }, { after: '', value: SECRET.card2 }];
+    draft.marks = [
+      { after: 'key is ', value: SECRET.token },
+      { after: 'write to ', value: SECRET.email4 },
+      { after: 'Card: ', value: SECRET.card },
+    ];
+    show(title('Notes'),
+      el('div', { className: 'field' }, el('label', { htmlFor: 'find' }, 'Find'), secret(find, typedLetters)),
+      el('div', { className: 'field' }, el('label', { htmlFor: 'draft' }, 'Draft'), secret(draft, typedLetters)));
+    await sleep(500);
+    // A slip near the end, deleted and typed again.
+    find.marks[0].typing = true;
+    await typeAll(find, SECRET.email3.slice(0, 16), 45);
+    await typeAll(find, 'xq', 45);
+    for (let i = 0; i < 2; i++) { edit('delete'); await sleep(90); }
+    await typeAll(find, SECRET.email3.slice(16), 45);
+    find.marks[0].typing = false;
+    await sleep(500);
+    find.select();
+    edit('delete');
+    await sleep(400);
+    edit('insertText', SECRET.card2);
+    await sleep(700);
+    // Back to the address, and forward to the card again.
+    for (const step of ['undo', 'undo', 'redo', 'redo']) {
+      edit(step);
+      await sleep(600);
+    }
+    find.select();
+    edit('delete');
+    await sleep(300);
+
+    await typeAll(draft, 'Hi team, the new key is ', 40);
+    await typeSecret(draft, draft.marks[0], SECRET.token, 40);
+    edit('insertText', '\n');
+    await typeAll(draft, 'and please write to ', 40);
+    draft.marks[1].typing = true;
+    // The slip comes after the `@`: a beginning that tells nothing yet stays visible when it is typed
+    // more slowly than the delay, which no scanner can help.
+    await typeAll(draft, SECRET.email4.slice(0, 16), 40);
+    for (let i = 0; i < 4; i++) { edit('delete'); await sleep(70); }
+    await typeAll(draft, SECRET.email4.slice(12), 40);
+    draft.marks[1].typing = false;
+    // As a click would, so that undo takes back only what is pasted next.
+    draft.setSelectionRange(draft.value.length, draft.value.length);
+    await sleep(100);
+    edit('insertText', '\nCard: ');
+    await sleep(300);
+    edit('insertText', SECRET.card);
+    await sleep(700);
+    edit('undo');
+    await sleep(500);
+    await typeAll(draft, 'later', 40);
+    await sleep(300);
+    // The whole first line goes, and comes back.
+    draft.setSelectionRange(0, draft.value.indexOf('\n') + 1);
+    edit('delete');
+    await sleep(600);
+    edit('undo');
+    await sleep(800);
+  },
+
+  /** Suggestions open under a field while someone types, and one of them is picked. */
+  async suggestions() {
+    const people = [SECRET.email, SECRET.email2, SECRET.email3, SECRET.email4,
+      'jonas.berg@example.com', 'julia.marsh@example.net', 'jane.roe@example.org', 'bianca.ortiz@example.com'];
+    const list = el('div', { role: 'listbox', style: 'position:absolute;z-index:2;left:0;top:64px;width:460px;background:#fff;border:1px solid #aaa49a;border-radius:6px;box-shadow:0 6px 18px rgb(0 0 0 / 15%)' });
+    const field = (label, id, value) => {
+      const input = el('input', { type: 'text', id, autocomplete: 'off', spellcheck: false });
+      input.marks = [{ after: '', value }];
+      input.oninput = () => suggest(input);
+      return [el('div', { className: 'field', style: 'position:relative' }, el('label', { htmlFor: id }, label),
+        secret(input, typedLetters)), input];
+    };
+    const suggest = input => {
+      const typed = input.value;
+      const found = typed ? people.filter(person => person.startsWith(typed)).slice(0, 5) : [];
+      secrets = secrets.filter(({ element }) => !list.contains(element));
+      list.replaceChildren(...found.map((person, i) => el('div', { role: 'option', style: `padding:8px 12px;${i ? '' : 'background:#e6e1d6'}` },
+        hidden(person))));
+      if (found.length) input.parentElement.append(list);
+      else list.remove();
+    };
+    const [toRow, to] = field('To', 'to', SECRET.email3);
+    const [ccRow, cc] = field('Copy to', 'cc', SECRET.email2);
+    show(title('New message'), toRow, ccRow, prose(0), prose(1));
+    await sleep(500);
+    to.marks[0].typing = true;
+    await typeAll(to, SECRET.email3.slice(0, 5), 90);
+    await sleep(500);
+    // Picked from the list: it goes into the field.
+    to.value = SECRET.email3;
+    to.marks[0].typing = false;
+    suggest(to);
+    list.remove();
+    await sleep(700);
+    cc.marks[0].typing = true;
+    await typeAll(cc, 'b', 90);
+    await sleep(300);
+    await typeAll(cc, SECRET.email2.slice(1, 3), 90);
+    await sleep(400);
+    list.remove();
+    await typeAll(cc, SECRET.email2.slice(3), 70);
+    cc.marks[0].typing = false;
+    await sleep(1000);
+  },
+
+  /**
+   * A card number is typed slowly under numbers that look like it but aren't one, while the page
+   * moves by a row now and then once it can be recognised. Nothing filled in from other places may
+   * show its digits.
+   */
+  async 'look-alike numbers'() {
+    const field = el('input', { type: 'text', id: 'card', autocomplete: 'off', spellcheck: false, className: 'mono' });
+    field.marks = [{ after: '', value: SECRET.card }];
+    // The last digit makes each of these fail the card check.
+    const rows = Array.from({ length: 30 }, (_, i) => el('div', { className: 'mono', style: 'line-height:28px' },
+      `4242 4242 4242 42${40 + (i % 9) + (i % 9 >= 2 ? 1 : 0)}`));
+    show(title('Payments'), ...rows.slice(0, 7), el('div', { className: 'field', style: 'margin:8px 0' },
+      el('label', { htmlFor: 'card' }, 'Pay with'), secret(field, typedLetters)), ...rows.slice(7), prose(0), prose(1));
+    await sleep(600);
+    field.marks[0].typing = true;
+    // Up to the fifth digit as fast as people type a number they know, slowly after that.
+    for (const [i, key] of [...SECRET.card].entries()) {
+      await typeAll(field, key, i < 6 ? 110 : 220);
+      if (i % 4 === 3 && i > 4) scrollBy(0, 28);
+    }
+    field.marks[0].typing = false;
+    await sleep(1200);
+  },
+
+  /** Messages keep coming in while someone writes one. */
+  async chat() {
+    const log = el('div', { style: 'height:360px;width:640px;overflow-y:auto;padding:12px 16px;background:#fff;border:1px solid #c9c4b8;border-radius:8px' });
+    const box = el('input', { type: 'text', id: 'say', autocomplete: 'off', spellcheck: false, style: 'width:640px;margin-top:10px' });
+    box.marks = [{ after: 'mail me at ', value: SECRET.email4 }];
+    const say = (who, ...parts) => {
+      log.append(el('p', { style: 'margin:0 0 10px' }, el('b', {}, `${who}: `), ...parts));
+      log.scrollTop = log.scrollHeight;
+    };
+    show(title('Chat'), log, secret(box, typedLetters));
+    for (let i = 0; i < 6; i++) say(i % 2 ? 'Sam' : 'Ola', PROSE[i]);
+    await sleep(800);
+    const incoming = [
+      ['Sam', 'Call me on ', hidden(SECRET.phone), ' after five.'],
+      ['Ola', PROSE[1]],
+      ['Sam', 'The card is ', hidden(SECRET.card2), '.'],
+      ['Ola', 'Or write to ', hidden(SECRET.email2), ' instead.'],
+      ['Sam', PROSE[3]],
+      ['Ola', 'Key ', hidden(SECRET.key, { className: 'mono' })],
+    ];
+    const talk = (async () => {
+      for (const [who, ...parts] of incoming) {
+        await sleep(650);
+        say(who, ...parts);
+      }
+    })();
+    await typeAll(box, 'sure, mail me at ', 60);
+    await typeSecret(box, box.marks[0], SECRET.email4, 60);
+    await talk;
+    say('Me', 'sure, mail me at ', hidden(SECRET.email4));
+    box.value = '';
+    await sleep(1500);
   },
 
   async 'window drag'({ windowId }) {

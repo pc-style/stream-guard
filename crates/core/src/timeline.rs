@@ -195,7 +195,9 @@ impl Timeline {
                 covers.extend_from_slice(&reading.paths);
             } else if i <= settled {
                 // The system itself says where windows are, without that wait.
-                covers.extend(reading.paths.iter().filter(|c| !is_window(c)).cloned());
+                let paths = reading.paths.iter().filter(|c| !is_window(c));
+                covers.extend(paths.filter(|c| self.has(after, c)).cloned());
+                covers.extend_from_slice(&reading.arrivals);
             } else {
                 covers.extend_from_slice(&reading.arrivals);
             }
@@ -207,17 +209,35 @@ impl Timeline {
     /// frame. The others are for where one may have been.
     pub fn located(&self, captured: Instant) -> Vec<Cover> {
         let first_from = |time| self.readings.iter().position(|r| r.started >= time);
-        let is_checked = first_from(captured + TEXT_BEHIND).is_some();
-        let Some(before) = self.first_needed(captured).filter(|_| is_checked) else {
+        let (Some(before), Some(after)) = (
+            self.first_needed(captured),
+            first_from(captured + TEXT_BEHIND),
+        ) else {
             return Vec::new();
         };
         // Places can be later than the text, so a reading after the frame may still have an old one.
         let settled = first_from(captured + PLACES_BEHIND).unwrap_or(self.readings.len() - 1);
-        let near = self.readings.range(before..=settled);
-        let near = near.flat_map(|r| &r.covers);
+        let near = self.readings.range(before..=after).flat_map(|r| &r.covers);
+        let late = self
+            .readings
+            .range(after + 1..=settled)
+            .flat_map(|r| &r.covers);
         let later = self.readings.range(before + 1..).flat_map(|r| &r.arrivals);
-        let located = near.chain(later).filter(|cover| !cover.anywhere);
+        let located = near.chain(late.chain(later).filter(|c| self.has(after, c)));
+        let located = located.filter(|cover| !cover.anywhere);
         without_repeats(located.cloned().collect())
+    }
+
+    /// Whether the reading at `index` has the secret of `cover` anywhere in its window, also out of
+    /// view, or couldn't read that window.
+    ///
+    /// Text is at most `TEXT_BEHIND` late, so a secret that the first reading which started that long
+    /// after a frame doesn't have was not in the frame. Where later readings have it says nothing
+    /// about the frame, except that its beginning may have been typed there. That stays doubtful.
+    fn has(&self, index: usize, cover: &Cover) -> bool {
+        let reading = &self.readings[index];
+        let same = |c: &Cover| c.window == cover.window && (c.key == cover.key || is_window(c));
+        reading.covers.iter().chain(&reading.out_of_view).any(same)
     }
 
     /// The secrets that didn't move around `captured`: the last reading before it and the first one
@@ -459,7 +479,11 @@ impl Entry {
                     } else {
                         unseen_paths(cover, &gone, came_from, moved(cover), dragged, room(cover))
                     };
-                    (paths, true)
+                    // Typed on or shortened where the reading before covered the rest, so no part of
+                    // it was visible before.
+                    let was_covered = |old: &&Cover| edited.contains(*old) && is_edited(old, cover);
+                    let typed_on = edited.contains(cover) && gone.iter().any(was_covered);
+                    (paths, !typed_on)
                 }
             };
             self.paths.extend(paths.into_iter().map(|rect| Cover {
@@ -2078,6 +2102,92 @@ mod tests {
         for i in 0..4 {
             assert!(hides(&covers.after(i), place[0].rect), "{i}");
         }
+    }
+
+    /// The reading at 400 is the first that started late enough after the frame at 200, and it doesn't
+    /// have the address. So it wasn't in that frame, and later readings say nothing about where.
+    #[test]
+    fn a_secret_that_turned_up_after_a_frame_is_only_doubtful_there() {
+        let room = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let new = secret(2, 50.0, 300.0);
+        let below = Rect::new(50.0, 500.0, 100.0, 16.0);
+        let zero = Instant::now();
+        let located = |timeline: &Timeline, at| -> Vec<Rect> {
+            timeline
+                .located(zero + ms(at))
+                .iter()
+                .map(|c| c.rect)
+                .collect()
+        };
+        let then = |second: &[Cover]| {
+            let readings: Vec<(u64, u64, &[Cover])> = [0, 200, 400, 600, 800, 1000]
+                .into_iter()
+                .map(|at| {
+                    (
+                        at,
+                        at + 10,
+                        if at == 400 {
+                            second
+                        } else if at < 600 {
+                            &[][..]
+                        } else {
+                            slice::from_ref(&new)
+                        },
+                    )
+                })
+                .collect();
+            timeline_with(zero, &[seen(1, room)], &readings)
+        };
+        let timeline = then(&[]);
+        // Its beginning may have been typed there, so it stays covered where it is.
+        assert!(hides(&rects(&timeline, zero + ms(200)), new.rect));
+        assert_eq!(located(&timeline, 200), []);
+        // Nothing says where it came from, but not in that frame.
+        assert!(!touches(&rects(&timeline, zero + ms(200)), below));
+        // The reading at 600 is the first one late enough for the frame at 450.
+        assert_eq!(located(&timeline, 450), [new.rect]);
+        assert!(touches(&rects(&timeline, zero + ms(450)), below));
+
+        // A window that the reading at 400 couldn't read may have had it.
+        let timeline = then(&[window(9, 0.0, 0.0)]);
+        assert_eq!(located(&timeline, 200), [new.rect]);
+    }
+
+    /// Someone types on an address after its beginning was found. What is typed later wasn't there
+    /// before, but the beginning was visible before anything found it.
+    #[test]
+    fn what_is_typed_on_is_covered_only_from_the_reading_before() {
+        let room = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let short = wide_secret(1, 50.0, 100.0, 40.0);
+        let long = wide_secret(2, 50.0, 100.0, 60.0);
+        let zero = Instant::now();
+        let mut timeline = Timeline::new();
+        for (started, covers, edited) in [
+            (0, vec![], vec![]),
+            (500, vec![], vec![]),
+            (1500, vec![short.clone()], vec![short.clone()]),
+            (2500, vec![long.clone()], vec![short.clone(), long.clone()]),
+            (3500, vec![long.clone()], vec![]),
+        ] {
+            timeline.push(CoverSet {
+                started: zero + ms(started),
+                asked: zero + ms(started),
+                finished: zero + ms(started + 10),
+                windows: vec![seen(1, room)],
+                covers,
+                out_of_view: Vec::new(),
+                edited,
+                moved: Vec::new(),
+                vague: Vec::new(),
+            });
+        }
+        let typed_on = Rect::new(95.0, 100.0, 15.0, 16.0);
+        for at in [200, 600, 1200] {
+            let covers = rects(&timeline, zero + ms(at));
+            assert!(hides(&covers, short.rect), "{at}");
+            assert!(!touches(&covers, typed_on), "{at}");
+        }
+        assert!(hides(&rects(&timeline, zero + ms(2000)), long.rect));
     }
 
     /// The address is also in the page's header, so its key is nothing new. It is first found in
