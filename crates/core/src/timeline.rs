@@ -349,9 +349,9 @@ impl Timeline {
             if i > after {
                 covers.extend_from_slice(&reading.arrivals);
                 // Its end can have been deleted and typed again, and no reading may have seen it
-                // before that.
+                // before that. The first one with what was left can be newer than the frame.
                 let was_there = |c: &&Cover| {
-                    let mut old = self.readings[before].covers.iter();
+                    let mut old = self.readings.range(before..=after).flat_map(|r| &r.covers);
                     old.any(|old| old.window == c.window && !is_window(old) && is_edited(old, c))
                 };
                 covers.extend(reading.retyped.iter().filter(was_there).cloned());
@@ -2547,7 +2547,13 @@ mod tests {
         for at in [200, 600, 1200] {
             let covers = rects(&timeline, zero + ms(at));
             assert!(hides(&covers, short.rect), "{at}");
-            assert!(!touches(&covers, typed_on), "{at}");
+            // Between the readings at 500 and 1500, more can have been there and deleted again.
+            assert_eq!(touches(&covers, typed_on), at > 500, "{at}");
+            let located = timeline.located(zero + ms(at));
+            assert!(
+                !located.iter().any(|c| touches(&[c.rect], typed_on)),
+                "{at}"
+            );
         }
         assert!(hides(&rects(&timeline, zero + ms(2000)), long.rect));
     }
@@ -2560,21 +2566,28 @@ mod tests {
         let short = wide_secret(1, 50.0, 100.0, 40.0);
         let long = wide_secret(2, 50.0, 100.0, 60.0);
         let zero = Instant::now();
-        // The first reading that knows all places in the frame starts at 1550.
-        for again in [1300, 1700] {
+        // The frame is at 1000. The first reading that knows all places in it starts at 1550. What is
+        // left can be found long before the frame, right before it or right after it.
+        let found = [0, 950, 1050];
+        for (found, again) in found.into_iter().flat_map(|f| [(f, 1300), (f, 1700)]) {
             let mut timeline = Timeline::new();
             for started in (0..=3000).step_by(50) {
-                let covers = if started < again { &short } else { &long };
-                let edited = match started == again {
-                    true => vec![short.clone(), long.clone()],
-                    false => Vec::new(),
+                let covers = match started {
+                    _ if started < found => Vec::new(),
+                    _ if started < again => vec![short.clone()],
+                    _ => vec![long.clone()],
+                };
+                let edited = match started {
+                    _ if started == again => vec![short.clone(), long.clone()],
+                    _ if started == found => vec![short.clone()],
+                    _ => Vec::new(),
                 };
                 timeline.push(CoverSet {
                     started: zero + ms(started),
                     asked: zero + ms(started),
                     finished: zero + ms(started + 10),
                     windows: vec![seen(1, room)],
-                    covers: vec![covers.clone()],
+                    covers,
                     out_of_view: Vec::new(),
                     edited,
                     moved: Vec::new(),
@@ -2582,10 +2595,16 @@ mod tests {
                 });
             }
             let covers = rects(&timeline, zero + ms(1000));
-            assert!(hides(&covers, long.rect), "typed again at {again}");
+            assert!(
+                hides(&covers, long.rect),
+                "found at {found}, typed again at {again}"
+            );
             // It may not have been there, so what looks as before still shows.
             let located = timeline.located(zero + ms(1000));
-            assert!(located.iter().all(|c| c.rect == short.rect), "{again}");
+            assert!(
+                located.iter().all(|c| c.rect == short.rect),
+                "{found}, {again}"
+            );
         }
     }
 
