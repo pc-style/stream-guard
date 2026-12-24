@@ -70,7 +70,7 @@ A later frame is used up to a second and a half before it would leave the delay.
 
 ## Typing
 
-A secret that is being typed is on screen long before it is complete. The delay helps only when it is recognised in time, so the scanner looks for beginnings in what is being typed: an address from its `@` on, a card number from its fifth digit, a phone number or a bank account after a few digits, a key from the first letter after its prefix. What is typed into a field labelled "Your email", "Phone number" or similar counts from the second letter.
+A secret that is being typed is on screen long before it is complete. The delay helps only when it is recognised in time, so the scanner looks for beginnings in what is being typed: an address from its `@` on, a card number from its fifth digit, a phone number or a bank account after a few digits, a key from the first letter after its prefix. What is typed into a field labelled "Your email", "Phone number", "Copy to", "Cc" or similar counts from the second letter. One that only says "To" doesn't, because that can also be where a trip goes.
 
 The same text is often no secret when nobody types it, such as the `deploy@host` of a shell's prompt. So these rules apply only to a line that was in the reading before with a few letters less. The scanner keeps hashes of the lines for that, never the text. Something that was typed counts as finished when other text follows it or typing goes on in another line.
 
