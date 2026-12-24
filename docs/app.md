@@ -11,7 +11,7 @@ The small picture at the top left is what **Record** saves. The [PII Guard sourc
 
 **Cover everything** turns the whole picture in the app and in its recording grey. It stays grey until you choose **Show again**. Use it before you open something you're not sure about.
 
-**It does nothing in OBS.** While you stream, switch to a scene without your screen first. When you're done, close what was private and wait longer than your delay before you switch back.
+**It does nothing in OBS.** While you stream, switch to a scene without your screen first. When you're done, close what was private, then turn on **Studio Mode** in OBS and choose the scene with your screen. Go live with it only when its preview no longer shows anything private.
 
 ## Record
 
@@ -33,7 +33,7 @@ Viewers get your screen this much later. PII Guard needs the time to look for pr
 
 **What to hide** lists the kinds of text PII Guard looks for. Switch off what you don't mind showing.
 
-Under **Own phrases**, add anything else that must not show, such as your name, street or a client. Capital letters and accents don't matter, and a phrase is also found inside longer words. The list never shows more than the first letter of a phrase.
+Under **Own phrases**, add anything else that must not show, such as your name, street or a client. Capital letters and accents don't matter, and a phrase is also found inside longer words. The list shows at most the first letter of a phrase, until you click the eye next to it.
 
 **When private text appears** has two choices. **Cover only the text** is the normal one. **Cover the whole picture** hides everything as soon as something private shows, and waits until you show the picture again.
 

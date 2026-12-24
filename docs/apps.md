@@ -3,7 +3,7 @@ title: Your apps
 description: Which apps PII Guard can read, and what to do when a window stays grey.
 ---
 
-PII Guard asks each app for the text in its windows, the same way screen readers do. When an app doesn't answer, PII Guard covers its window. Only what viewers saw there before can stay visible, where it still looks the same.
+PII Guard asks each app for the text in its windows, the same way screen readers do. When an app doesn't answer, PII Guard covers its window. Only parts that look the same as in a picture that was checked shortly before or after can stay visible.
 
 To check the apps you have open, look at **Open apps** in PII Guard. To check only those on your main display, you can also run:
 
