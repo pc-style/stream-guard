@@ -55,9 +55,9 @@ const TRIES: usize = 6;
 /// How long to wait until Chromium knows that the page has scrolled.
 const NOTICES: Duration = Duration::from_millis(8);
 
-/// How long a text can go without a reading that looks for it, as when one runs out of time. In more
-/// than that, someone can pick up a row of a list and scroll its old place under a bar.
-const UNWATCHED: Duration = Duration::from_millis(500);
+/// How long a text can go without the page confirming where it is, as while that scrolls fast. In
+/// more than that, someone can pick up a row of a list and scroll its old place under a bar.
+const UNCONFIRMED: Duration = Duration::from_millis(500);
 
 /// How long to remember a text that no reading comes across anymore.
 const FORGET: Duration = Duration::from_secs(5);
@@ -166,8 +166,8 @@ pub(super) struct Checks {
 }
 
 struct Found {
-    /// When a reading last looked for it.
-    seen: Instant,
+    /// When the page last confirmed its place, also behind something.
+    confirmed: Instant,
     window: u32,
     /// Where all texts in the window were in the last reading that has this one where the page
     /// confirmed all of it.
@@ -260,7 +260,7 @@ impl Checks {
             // Nobody picks it up while it is out of view.
             let places = self.places.get(&text.window);
             let is_away = places.is_some_and(|places| !places.contains_key(element));
-            text.seen.elapsed() < if is_away { FORGET } else { UNWATCHED }
+            text.confirmed.elapsed() < if is_away { FORGET } else { UNCONFIRMED }
         });
         // One that wasn't looked for in the last reading can have gone anywhere since.
         let last = self.round;
@@ -291,7 +291,7 @@ impl Checks {
         limits: Limits,
     ) -> Check {
         if self.hidden.can_wait(&piece.element, Instant::now()) {
-            self.watch(&piece.element);
+            self.keep_found(&piece.element);
             return Check::There;
         }
         self.confirmed.remove(&piece.element);
@@ -325,6 +325,10 @@ impl Checks {
             front: Vec::new(),
             watched: vec![place.inflated(REACH)],
         };
+        // The page may have moved it anywhere in there, and only showed one end of it.
+        if let Seen::Within(areas) = &known.seen {
+            known.watched.extend(areas);
+        }
         let is_hidden = |window: &Rect| window.intersection(&known.watched[0]).is_some();
         if is_behind || front.all.iter().any(is_hidden) {
             let mut shown = vec![page.frame];
@@ -347,7 +351,21 @@ impl Checks {
         front: Front,
         limits: Limits,
     ) -> Check {
-        self.watch(&piece.element);
+        let check = self.check(page, piece, places, front, limits);
+        if check != Check::Lost {
+            self.keep_found(&piece.element);
+        }
+        check
+    }
+
+    fn check(
+        &mut self,
+        page: &Page,
+        piece: &mut Piece,
+        places: &[Rect],
+        front: Front,
+        limits: Limits,
+    ) -> Check {
         if let Some(search) = self.behind.get_mut(&piece.element) {
             search.round = self.round;
         }
@@ -474,9 +492,9 @@ impl Checks {
         self.found.contains_key(element)
     }
 
-    fn watch(&mut self, element: &Element) {
+    fn keep_found(&mut self, element: &Element) {
         if let Some(text) = self.found.get_mut(element) {
-            text.seen = Instant::now();
+            text.confirmed = Instant::now();
         }
     }
 
@@ -496,16 +514,19 @@ impl Checks {
             Rc::new(places)
         };
         let found = Found {
-            seen: Instant::now(),
+            confirmed: Instant::now(),
             window: front.window,
             places,
         };
         self.found.insert(piece.element.clone(), found);
     }
 
-    /// Checks a text when something else shows at one of its ends. The page can have scrolled it
-    /// under another part of itself, such as a bar at the top. Then the text shows nowhere else in the
-    /// page. Returns the areas that it can be in, or `None` when that is anywhere.
+    /// Checks a text when something else shows at one of its ends. Returns the areas that it can be
+    /// in, or `None` when that is anywhere.
+    ///
+    /// When the page shows the text itself at its other end, it is near there, whatever is in front
+    /// of the rest of it. Something can slide off a text that no reading saw before, and nothing else
+    /// says where that is.
     fn behind(
         &mut self,
         page: &Page,
@@ -514,18 +535,38 @@ impl Checks {
         front: Front,
         limits: Limits,
     ) -> Option<Vec<Rect>> {
+        let asked = other.point;
+        let mut shows = None;
+        if let Some(areas) = self.behind_bar(page, piece, other, front, limits, &mut shows) {
+            return Some(areas);
+        }
+        // Once more, because the page can have moved it meanwhile.
+        let point = shows?;
+        let shown = self.shown_at(page, &piece.element, point, limits);
+        if !matches!(shown, Ok(Some(Shown::Itself))) {
+            return None;
+        }
+        let area = scrolled::around(point, &piece.whole?).intersection(&page.frame)?;
+        let now = notices(page, asked, 0, limits, || piece.follow(limits));
+        (now == Now::Same).then(|| vec![area])
+    }
+
+    /// The same for a text that the page has scrolled under another part of itself, such as a bar at
+    /// the top. Then the text shows nowhere else in the page. `shows` becomes the point where the
+    /// page shows the text, if it does at one end.
+    fn behind_bar(
+        &mut self,
+        page: &Page,
+        piece: &mut Piece,
+        other: InFront,
+        front: Front,
+        limits: Limits,
+        shows: &mut Option<Point>,
+    ) -> Option<Vec<Rect>> {
+        *shows = other.there;
         let before = self.behind.remove(&piece.element);
         let around = around(&piece.element, limits).ok()?;
-        // What shows there says nothing about a text that has moved since it was read.
-        let is_still = piece.trail.is_empty();
-        let bar = match bar(page, &around, other.shown, limits) {
-            Ok(Some(bar)) => bar,
-            Ok(None) if is_still => {
-                self.found.remove(&piece.element);
-                return None;
-            }
-            _ => return None,
-        };
+        let bar = self.bar_over(page, piece, &around, other.shown, limits)?;
         let mut there = other.there;
         let last = before.as_ref().filter(|before| before.place == piece.frame);
         let mut last = last.and_then(|before| before.last);
@@ -539,12 +580,12 @@ impl Checks {
             });
             let shown = end.map(|end| self.shown_at(page, &piece.element, end, limits));
             match shown {
-                Some(Ok(Some(Shown::Itself))) => there = end,
+                Some(Ok(Some(Shown::Itself))) => {
+                    there = end;
+                    *shows = end;
+                }
                 Some(Ok(Some(Shown::Other(shown)))) => {
-                    match self::bar(page, &around, shown, limits) {
-                        Ok(Some(bar)) => last = Some(bar),
-                        _ => return None,
-                    }
+                    last = Some(self.bar_over(page, piece, &around, shown, limits)?);
                 }
                 Some(_) => return None,
                 None => {}
@@ -559,7 +600,9 @@ impl Checks {
             .clone()
             .all(|bar| has_scrolled_under(text, &bar, then, now))
         {
-            if is_still && !inside.all(|bar| can_have_scrolled_under(text, &bar, then, now)) {
+            if piece.trail.is_empty()
+                && !inside.all(|bar| can_have_scrolled_under(text, &bar, then, now))
+            {
                 self.found.remove(&piece.element);
             }
             return None;
@@ -573,6 +616,8 @@ impl Checks {
         if !self.shows_next_to(page, text, &bar, (&then, &now), front, limits) {
             return None;
         }
+        // The search can take several readings.
+        self.keep_found(&piece.element);
         let mut is_searched = true;
         if there.is_none() {
             let before = before.map(|before| before.left);
@@ -598,6 +643,24 @@ impl Checks {
         // By now Chromium knows where the text is, if the page found it.
         let now = notices(page, other.point, 0, limits, || piece.follow(limits));
         (now == Now::Same && is_searched).then_some(areas)
+    }
+
+    /// The [`bar`] that shows at one end of a text. When the page shows none there, the text has left
+    /// that place.
+    fn bar_over(
+        &mut self,
+        page: &Page,
+        piece: &Piece,
+        around: &[Element],
+        shown: Element,
+        limits: Limits,
+    ) -> Option<Rect> {
+        let bar = bar(page, around, shown, limits).ok()?;
+        // What shows there says nothing about a text that has moved since it was read.
+        if bar.is_none() && piece.trail.is_empty() {
+            self.found.remove(&piece.element);
+        }
+        bar
     }
 
     /// Whether the page confirms the texts closest to one that is behind `bar`, of those that scrolled

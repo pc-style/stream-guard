@@ -58,6 +58,9 @@ const HAS_LAST: &str = "only a window with a last picture keeps that";
 /// How far something moved from one picture to another, to the right and down.
 pub(crate) type Way = (isize, isize);
 
+/// Parts of places, each with the number of its place.
+type Parts = Vec<(usize, Area)>;
+
 /// Fills doubtful places of frames. The frames themselves only say how far the page in them has
 /// scrolled, and where the secrets are. Every pixel that is filled in comes from a picture that
 /// viewers may see, so a wrong guess can show an old part of a page but nothing that has to stay
@@ -80,6 +83,9 @@ pub struct Filler {
     notes: Notes,
     /// Since when each window would have been covered too much.
     kept: HashMap<u64, Instant>,
+    /// The last picture of each window that showed most of it. One that would be covered too much
+    /// keeps that, and not a picture that has large covers itself.
+    good: HashMap<u64, Rc<Safe>>,
     /// The cells that were covered a moment ago.
     left: HashMap<(usize, usize), Left>,
 }
@@ -113,6 +119,9 @@ struct Notes {
     way: Way,
     /// Whether the place of everything in it was known without looking.
     is_still: bool,
+    /// The windows in it, and those of which it shows most.
+    windows: Vec<u64>,
+    good: Vec<u64>,
 }
 
 /// A picture that viewers may see, apart from what its covers hide.
@@ -153,8 +162,10 @@ impl Filler {
         let all: Vec<(&Cover, Area)> = all.collect();
         self.notes.places = self.follower.learn(frame, resting, frame.captured);
         self.look_ahead(ahead, frame.captured);
+        self.notes.windows = windows.iter().map(|window| window.id).collect();
         if doubtful.is_empty() {
             self.notes.is_still = true;
+            self.notes.good.clone_from(&self.notes.windows);
             self.kept.clear();
             return covers;
         }
@@ -176,12 +187,29 @@ impl Filler {
             covers.iter().cloned().chain(left).collect::<Vec<Cover>>()
         };
         let (mut covers, mut needed) = (with(left), with(needed));
-        for area in keeps {
-            self.show_again(frame, &area);
-            covers = self.covers_again(frame, &area, covers);
-            needed = self.covers_again(frame, &area, needed);
+        // Later the page can show something else altogether. These pictures are large, too.
+        self.good.retain(|window, good| {
+            let since = self.kept.get(window).copied().unwrap_or(frame.captured);
+            let is_brief = frame.captured.saturating_duration_since(since) < LONGEST;
+            is_brief && since.saturating_duration_since(good.frame.captured) < LONGEST
+        });
+        for (window, area) in keeps {
+            let seen = self.seen.clone().expect(HAS_LAST);
+            let good = self
+                .good
+                .get(&window)
+                .filter(|good| good.frame.is_like(frame));
+            let last = good.cloned().unwrap_or(seen);
+            self.show_again(frame, &last, &area);
+            covers = covers_again(frame, &last, &area, covers);
+            needed = covers_again(frame, &last, &area, needed);
         }
         self.notes.needed = Some(needed);
+        // What they cover is shown elsewhere or filled, and may be seen later.
+        for (cover, area) in bridges(frame, &covers) {
+            self.notes.under.push((area, cut_out(frame, &area)));
+            covers.push(cover);
+        }
         covers
     }
 
@@ -227,7 +255,7 @@ impl Filler {
         (places, sure): (&[Area], &[Area]),
         doubtful: &[Cover],
         windows: &[SeenWindow],
-    ) -> ([Vec<(usize, Area)>; 2], Vec<Area>) {
+    ) -> ([Parts; 2], Vec<(u64, Area)>) {
         let mut open = open(places, sure, frame, &grey);
         let (seen, whole) = (self.seen.as_deref(), self.whole.as_deref());
         let is_seen = |safe: &Safe| seen.is_some_and(|seen| ptr::eq(seen, safe));
@@ -279,16 +307,24 @@ impl Filler {
                 let since = since.unwrap_or(frame.captured);
                 kept.insert(window, since);
                 let is_brief = frame.captured.saturating_duration_since(since) < LONGEST;
-                is_brief.then_some(areas)
+                is_brief.then(|| areas.into_iter().map(move |area| (window, area)))
             });
-            areas.flatten().collect::<Vec<Area>>()
+            areas.flatten().collect::<Vec<(u64, Area)>>()
         };
         let left: Vec<(usize, Area)> = open.iter().flat_map(|o| o.parts.clone()).collect();
         let mut keeps = keep(frame, &left, MOST_LEFT);
+        let kept_areas: Vec<Area> = keeps.iter().map(|(_, area)| *area).collect();
         for open in &mut open {
-            open.leave_out(&keeps);
+            open.leave_out(&kept_areas);
         }
         open.retain(|open| !open.parts.is_empty());
+        // What is left where a picture looked the same was covered in that picture or outside of it.
+        // That has the shape of covers, which viewers see anyway, and goes along with them.
+        let mut matched = Vec::new();
+        for open in open.iter_mut().filter(|open| open.matched) {
+            open.origin = Some(matched.len());
+            matched.push(open.parts.clone());
+        }
 
         // The edges of what moves are inside of cells.
         for size in FINE {
@@ -312,9 +348,25 @@ impl Filler {
             open.retain(|open| !open.parts.is_empty());
         }
 
-        let parts = open.iter().flat_map(|open| &open.parts);
-        let cells: HashSet<(usize, usize)> = parts.flat_map(|(_, area)| area.cells()).collect();
-        let needed = within(&merged(cells.iter().copied().collect()), places);
+        // Smaller cells may still find all of it. Where they find only some, what is left could show
+        // the shape of what is there, so all of it is covered.
+        let mut is_left = vec![false; matched.len()];
+        let mut cells: HashSet<(usize, usize)> = HashSet::new();
+        for open in &open {
+            match open.origin {
+                Some(i) => is_left[i] = true,
+                None => cells.extend(open.parts.iter().flat_map(|(_, area)| area.cells())),
+            }
+        }
+        let exact = matched.into_iter().zip(is_left);
+        let exact = exact.filter_map(|(parts, is_left)| is_left.then_some(parts));
+        let exact: Vec<(usize, Area)> = exact.flatten().collect();
+        let shapes = within(
+            &tidied(exact.iter().map(|(_, area)| *area).collect()),
+            places,
+        );
+        let mut needed = within(&merged(cells.iter().copied().collect()), places);
+        needed.extend_from_slice(&shapes);
         keeps.extend(keep(frame, &needed, MOST_COVERED));
         self.kept = kept;
         let now = frame.captured;
@@ -331,44 +383,37 @@ impl Filler {
         }
         let covered = self.left.iter();
         let covered = covered.filter(|(_, left)| left.came_back || left.last == now);
-        let left = within(&merged(covered.map(|(cell, _)| *cell).collect()), places);
+        let mut left = within(&merged(covered.map(|(cell, _)| *cell).collect()), places);
+        left.extend(shapes);
         // What is only covered because of what is next to it has been filled, and may be seen later.
-        let unknown = runs(cells.into_iter().collect());
+        let mut unknown = runs(cells.into_iter().collect());
+        unknown.extend(exact.into_iter().map(|(_, area)| area));
         let under = left.iter().map(|(_, area)| *area).collect();
-        let under = [&unknown, sure, &keeps].into_iter().fold(under, without);
+        let kept_areas: Vec<Area> = keeps.iter().map(|(_, area)| *area).collect();
+        let under = [&unknown, sure, &kept_areas]
+            .into_iter()
+            .fold(under, without);
+        let is_good = |(window, _, share): &(&SeenWindow, Vec<Area>, f64)| {
+            !self.kept.contains_key(&window.id) && *share <= FEW_COVERED
+        };
+        let good = shares(frame, doubtful, &left, windows)
+            .into_iter()
+            .filter(is_good);
+        let good = good.map(|(window, _, _)| window.id).collect();
+        self.notes.good = good;
         let under = under.into_iter().map(|area| (area, cut_out(frame, &area)));
         self.notes.under = under.collect();
         self.notes.grey = Some(grey);
         ([left, needed], keeps)
     }
 
-    /// Shows a part of the last picture again.
-    fn show_again(&mut self, frame: &mut Frame, area: &Area) {
-        let seen = self.seen.as_ref().expect(HAS_LAST);
+    /// Shows a part of an earlier picture again.
+    fn show_again(&mut self, frame: &mut Frame, last: &Safe, area: &Area) {
         // What viewers see doesn't match this frame anymore.
         self.notes.grey = None;
         self.notes.way = (0, 0);
         self.notes.places.clear();
-        copy(frame, &seen.frame, area, (0, 0));
-    }
-
-    /// All covers after that: in the area those of the last picture, and `covers` around it.
-    fn covers_again(&self, frame: &Frame, area: &Area, covers: Vec<Cover>) -> Vec<Cover> {
-        let seen = self.seen.as_ref().expect(HAS_LAST);
-        let known = areas(&seen.covers, frame).zip(areas(&covers, frame));
-        let (then, now) = known.expect("all of them are in the frame");
-        let part = |cover: &Cover, area: Area| Cover {
-            rect: area.covered(frame),
-            ..cover.clone()
-        };
-        let outside = covers.iter().zip(&now);
-        let outside = outside.flat_map(|(cover, whole)| {
-            let parts = whole.minus(area).into_iter();
-            parts.map(|rest| part(cover, rest))
-        });
-        let inside = seen.covers.iter().zip(&then);
-        let inside = inside.filter_map(|(cover, whole)| Some(part(cover, whole.and(area)?)));
-        outside.chain(inside).collect()
+        copy(frame, &last.frame, area, (0, 0));
     }
 
     /// Takes note of a picture that viewers get to see. `covers` are painted in it already.
@@ -420,6 +465,10 @@ impl Filler {
         if notes.is_still || self.whole.is_none() {
             self.whole = Some(seen.clone());
         }
+        self.good.retain(|window, _| notes.windows.contains(window));
+        for window in notes.good {
+            self.good.insert(window, seen.clone());
+        }
         self.seen = Some(seen);
     }
 
@@ -456,6 +505,81 @@ impl Filler {
     }
 }
 
+/// All covers after a part of an earlier picture is shown again: in the area those of that picture,
+/// and `covers` around it.
+fn covers_again(frame: &Frame, last: &Safe, area: &Area, covers: Vec<Cover>) -> Vec<Cover> {
+    let known = areas(&last.covers, frame).zip(areas(&covers, frame));
+    let (then, now) = known.expect("all of them are in the frame");
+    let part = |cover: &Cover, area: Area| Cover {
+        rect: area.covered(frame),
+        ..cover.clone()
+    };
+    let outside = covers.iter().zip(&now);
+    let outside = outside.flat_map(|(cover, whole)| {
+        let parts = whole.minus(area).into_iter();
+        parts.map(|rest| part(cover, rest))
+    });
+    let inside = last.covers.iter().zip(&then);
+    let inside = inside.filter_map(|(cover, whole)| Some(part(cover, whole.and(area)?)));
+    outside.chain(inside).collect()
+}
+
+/// Covers for the narrow strips between covers of a window. They look like cracks and show too little
+/// to say anything. Each comes with what it paints.
+fn bridges(frame: &Frame, covers: &[Cover]) -> Vec<(Cover, Area)> {
+    /// Strips up to this many pixels wide.
+    const NARROW: usize = 8;
+    let Some(all) = areas(covers, frame) else {
+        return Vec::new();
+    };
+    let is_narrow = |from: usize, to: usize| (1..=NARROW).contains(&to.saturating_sub(from));
+    let own: Vec<(&Cover, Area)> = covers.iter().zip(all.iter().copied()).collect();
+    let mut bridges = Vec::new();
+    for (i, (cover, one)) in own.iter().enumerate() {
+        let others = own[i + 1..]
+            .iter()
+            .filter(|(other, _)| other.window == cover.window);
+        for (_, other) in others {
+            let (top, bottom) = if one.y.0 <= other.y.0 {
+                (one, other)
+            } else {
+                (other, one)
+            };
+            let (left, right) = if one.x.0 <= other.x.0 {
+                (one, other)
+            } else {
+                (other, one)
+            };
+            let x = (one.x.0.max(other.x.0), one.x.1.min(other.x.1));
+            let y = (one.y.0.max(other.y.0), one.y.1.min(other.y.1));
+            let gap = if x.0 < x.1 && is_narrow(top.y.1, bottom.y.0) {
+                Area {
+                    x,
+                    y: (top.y.1, bottom.y.0),
+                }
+            } else if y.0 < y.1 && is_narrow(left.x.1, right.x.0) {
+                Area {
+                    x: (left.x.1, right.x.0),
+                    y,
+                }
+            } else {
+                continue;
+            };
+            for part in without(vec![gap], &all) {
+                let rect = part.covered(frame);
+                bridges.push((
+                    Cover {
+                        rect,
+                        ..(*cover).clone()
+                    },
+                    part,
+                ));
+            }
+        }
+    }
+    bridges
+}
+
 /// How many pixels are in at least one of these.
 fn size_together(areas: impl Iterator<Item = Area>) -> usize {
     let mut all: Vec<Area> = Vec::new();
@@ -486,7 +610,25 @@ fn crowded(
     windows: &[SeenWindow],
     most: impl Fn(u64) -> f64,
 ) -> Vec<(u64, Vec<Area>)> {
-    let mut crowded = Vec::new();
+    let shares = shares(frame, doubtful, left, windows).into_iter();
+    // One that can't be read stays covered, so its last picture would only get older.
+    let is_crowded = |(window, _, share): &(&SeenWindow, Vec<Area>, f64)| {
+        window.unreadable.is_none() && *share > most(window.id)
+    };
+    let crowded = shares.filter(is_crowded);
+    crowded
+        .map(|(window, visible, _)| (window.id, visible))
+        .collect()
+}
+
+/// The visible parts of windows, and how much of them is `left` to cover.
+fn shares<'a>(
+    frame: &Frame,
+    doubtful: &[Cover],
+    left: &[(usize, Area)],
+    windows: &'a [SeenWindow],
+) -> Vec<(&'a SeenWindow, Vec<Area>, f64)> {
+    let mut shares = Vec::new();
     let mut front: Vec<Area> = Vec::new();
     for window in windows.iter().filter(|window| window.desktop.is_none()) {
         let Some(whole) = Area::under(&window.frame, frame) else {
@@ -500,12 +642,9 @@ fn crowded(
         let own = own.flat_map(|(_, part)| visible.iter().filter_map(|area| area.and(part)));
         let covered = size_together(own);
         let size: usize = visible.iter().map(Area::size).sum();
-        // One that can't be read stays covered, so its last picture would only get older.
-        if window.unreadable.is_none() && covered as f64 > most(window.id) * size as f64 {
-            crowded.push((window.id, visible));
-        }
+        shares.push((window, visible, covered as f64 / size.max(1) as f64));
     }
-    crowded
+    shares
 }
 
 impl Safe {
@@ -585,6 +724,8 @@ fn open(places: &[Area], sure: &[Area], frame: &Frame, grey: &Grey) -> Vec<Open>
                 cell,
                 contrast: 0.0,
                 parts,
+                matched: false,
+                origin: None,
             };
             new.leave_out(sure);
             open.extend(new.narrowed(grey));
@@ -713,6 +854,11 @@ struct Open {
     /// How far its pixels are from their average.
     contrast: f32,
     parts: Vec<(usize, Area)>,
+    /// Whether a picture looked like it. What is left of it then was covered in that picture or
+    /// outside of it.
+    matched: bool,
+    /// The cell of the first try that this is part of, when a picture looked like that.
+    origin: Option<usize>,
 }
 
 /// How much cells may differ, compared with what there is to see in them. The same text stayed below
@@ -767,6 +913,7 @@ impl Open {
 
     /// Shows what viewers may see of another picture.
     fn fill(&mut self, frame: &mut Frame, safe: &Safe, way: Way) {
+        self.matched = true;
         let size = (frame.width as usize, frame.height as usize);
         let mut left = Vec::new();
         for (i, part) in self.parts.drain(..) {
@@ -820,6 +967,8 @@ impl Open {
                     cell,
                     contrast: 0.0,
                     parts: parts.collect(),
+                    matched: false,
+                    origin: self.origin,
                 };
                 all.extend(new.narrowed(grey));
             }
@@ -1102,6 +1251,34 @@ fn merged(mut cells: Vec<(usize, usize)>) -> Vec<Area> {
     shapes.iter().map(|(shape, _)| shape.in_pixels()).collect()
 }
 
+/// Puts areas that touch or nearly touch together where that covers little more, so that what cells
+/// cut apart is one shape again.
+fn tidied(mut areas: Vec<Area>) -> Vec<Area> {
+    /// How far apart they may be.
+    const NEAR: usize = 4;
+    /// How many times as large as what is in it a shape may be.
+    const SPARSE: f64 = 1.3;
+    areas.sort_unstable_by_key(|area| (area.y.0, area.x.0));
+    let mut shapes: Vec<(Area, usize)> = Vec::new();
+    for area in areas {
+        let (mut area, mut size) = (area, area.size());
+        while let Some(i) = shapes.iter().position(|(shape, other)| {
+            let is_near = shape.x.0 <= area.x.1 + NEAR
+                && area.x.0 <= shape.x.1 + NEAR
+                && shape.y.0 <= area.y.1 + NEAR
+                && area.y.0 <= shape.y.1 + NEAR;
+            let overlap = area.and(shape).map_or(0, |both| both.size());
+            is_near && area.hull(*shape).size() as f64 <= SPARSE * (size + other - overlap) as f64
+        }) {
+            let (shape, other) = shapes.swap_remove(i);
+            let overlap = area.and(&shape).map_or(0, |both| both.size());
+            (area, size) = (area.hull(shape), size + other - overlap);
+        }
+        shapes.push((area, size));
+    }
+    shapes.into_iter().map(|(shape, _)| shape).collect()
+}
+
 /// The parts of shapes that are in one of the places, each with the number of that.
 fn within(shapes: &[Area], places: &[Area]) -> Vec<(usize, Area)> {
     let mut all = Vec::new();
@@ -1258,6 +1435,33 @@ mod tests {
     }
 
     #[test]
+    fn a_window_keeps_a_picture_with_few_covers_unless_that_is_old() {
+        let windows = [window(ALL)];
+        // About a sixth of the window can't be filled, which is not enough to keep a picture.
+        let strip = cover(Rect::new(0.0, 0.0, ALL.w, ALL.h / 6.0));
+        for (after, kept) in [(500, 1), (4000, 2)] {
+            let mut filler = Filler::default();
+            let now = Instant::now();
+            let mut step = |after: u64, text: usize, doubtful: Vec<Cover>| {
+                let mut frame = page(now + Duration::from_millis(after), text, 0);
+                let covers = filler.fill(&mut frame, Vec::new(), doubtful, &[], None, &windows);
+                paint_covers(&mut frame, &covers);
+                filler.show(&frame, &covers);
+                frame
+            };
+            step(0, 1, Vec::new());
+            step(after - 100, 2, vec![strip.clone()]);
+            let frame = step(after, 3, vec![cover(ALL)]);
+            let below = (128..SIZE.1).flat_map(|y| (0..SIZE.0).map(move |x| (x, y)));
+            let differs = |(x, y): &(usize, usize)| at(&frame, *x, *y) != pixel(kept, *x, *y);
+            assert_eq!(below.filter(differs).count(), 0, "after {after} ms");
+            // Nothing is kept for longer than it can be used.
+            step(after + 3100, 4, vec![cover(ALL)]);
+            assert!(filler.good.is_empty(), "after {after} ms");
+        }
+    }
+
+    #[test]
     fn covers_that_come_back_do_not_flicker() {
         let mut filler = Filler::default();
         let now = Instant::now();
@@ -1377,8 +1581,10 @@ mod tests {
             (state.get() >> 33) as usize % below
         };
         let now = Instant::now();
-        // With these, each rule about what viewers may see is broken when it is left out.
-        for round in [100, 102] {
+        // With these, each rule about what viewers may see is broken when it is left out. From 200 on,
+        // some covers are rows close together, as where a column of secrets scrolls.
+        for round in [100, 102, 200, 201, 203] {
+            let is_stacked = round >= 200;
             state.set(round);
             let mut filler = Filler::default();
             let (mut scroll, mut top) = (random(100), random(200));
@@ -1406,6 +1612,17 @@ mod tests {
                 let place = cover(text_in_row(top));
                 let some = |most: usize| -> Vec<Cover> {
                     let rect = || {
+                        if is_stacked && random(2) == 0 {
+                            let (row, gap) = (8 + random(12), random(10));
+                            let y = random(12) * (row + gap);
+                            let size = (40 + random(200), row);
+                            return Rect::new(
+                                80.0 + random(9) as f64,
+                                y as f64,
+                                size.0 as f64,
+                                size.1 as f64,
+                            );
+                        }
                         let (x, y) = (random(SIZE.0), random(SIZE.1));
                         let size = (10 + random(300), 10 + random(120));
                         Rect::new(x as f64, y as f64, size.0 as f64, size.1 as f64)
@@ -1462,6 +1679,15 @@ mod tests {
                 assert!(
                     shown.iter().all(|p| p[3] != SECRET),
                     "round {round}, step {step}"
+                );
+                // What it keeps of the picture is filled from later.
+                let seen = filler.seen.as_ref().map(|seen| &seen.frame.pixels);
+                let seen = seen
+                    .into_iter()
+                    .flat_map(|pixels| pixels.as_chunks::<4>().0);
+                assert!(
+                    seen.into_iter().all(|p| p[3] != SECRET),
+                    "round {round}, step {step}: kept"
                 );
             }
         }

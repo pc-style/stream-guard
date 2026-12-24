@@ -5,7 +5,12 @@ use std::{
     collections::{BTreeMap, HashMap},
     mem,
     ops::Range,
-    process, thread,
+    process,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -18,8 +23,8 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFType};
 use objc2_core_graphics::{kCGDockWindowLevel, kCGStatusWindowLevel};
 use objc2_foundation::{NSURL, ns_string};
 use pii_guard_core::{
-    Content, Moved, ReadError, ReadRequest, Reading, Rect, Run, RunId, TextReader, Unreadable,
-    Vague, WindowReading,
+    Content, Moved, Places, ReadError, ReadRequest, Reading, Rect, Run, RunId, TextReader,
+    Unreadable, Vague, WindowReading,
 };
 
 #[path = "macos/app.rs"]
@@ -64,11 +69,27 @@ const MENU_BAR: Duration = Duration::from_millis(50);
 /// Room for the deepest window. The system only sets aside what is used.
 const STACK: usize = 16 << 20;
 
+/// How often to note where the windows are. Asking the window server takes a fraction of a
+/// millisecond, and a frame can show a window anywhere it went between two notes.
+const NOTE_PLACES: Duration = Duration::from_millis(8);
+
+/// The most places that wait to be taken. Nobody needs older ones.
+const MOST_PLACES: usize = 1000;
+
 pub(crate) fn reader() -> Result<Box<dyn TextReader>, ReadError> {
     if !is_allowed() {
         return Err(ReadError::PermissionNeeded);
     }
+    let places = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let noted = (Arc::clone(&places), Arc::clone(&stop));
+    thread::Builder::new()
+        .name("pii-guard-places".into())
+        .spawn(move || note_places(&noted.0, &noted.1))
+        .map_err(|e| ReadError::Unavailable(e.to_string()))?;
     Ok(Box::new(Reader {
+        places,
+        stop,
         apps: HashMap::new(),
         listener: Listener::start(),
         latest: Vec::new(),
@@ -128,6 +149,10 @@ fn is_trusted(prompt: bool, others: &[(&CFString, &CFType)]) -> bool {
 }
 
 struct Reader {
+    /// Where the windows were since they were last taken.
+    places: Arc<Mutex<Vec<Places>>>,
+    /// Ends the thread that notes them.
+    stop: Arc<AtomicBool>,
     apps: HashMap<i32, Watched>,
     listener: Listener,
     /// The pieces behind the runs of the latest reading, in the order of their ids, each with the
@@ -200,6 +225,8 @@ impl TextReader for Reader {
             }),
         };
         let mut answers = self.ask(&groups, &job);
+        // Where the windows went while they were read.
+        let now = screen::frames().unwrap_or_default();
 
         self.latest.clear();
         self.shown.clear();
@@ -216,7 +243,11 @@ impl TextReader for Reader {
             let content = match content {
                 Ok(pieces) => {
                     self.checks.note_places(window.id, &pieces);
-                    Content::Text(self.runs(pieces, &elements))
+                    let now = now.iter().find(|(id, _)| *id == window.id);
+                    let moved = now.map_or((0.0, 0.0), |(_, now)| {
+                        (window.frame.x - now.x, window.frame.y - now.y)
+                    });
+                    Content::Text(self.runs(pieces, &elements, moved))
                 }
                 Err(reason) => Content::Unreadable(reason),
             };
@@ -263,6 +294,26 @@ impl TextReader for Reader {
         }
         // What is behind the windows of its own app isn't even read.
         let is_hidden = window.behind.iter().any(|front| hides(front, &piece.frame));
+        // While the window moves, the page answers for wherever it has gone by then, so no check
+        // can confirm a place, and two answers can be for two places of the window. Then nothing in
+        // the window counts as known, and the secret is covered where the app says, as of the
+        // window's place in this reading.
+        if piece.page.is_some()
+            && !is_hidden
+            && let Some(before) = screen::frame_of(window.id)
+            && before != window.frame
+        {
+            let place = piece.locate_at_once(range, limits);
+            let after = screen::frame_of(window.id).unwrap_or(before);
+            let (id, frame) = (window.id.into(), window.frame);
+            window.vague.push(Vague {
+                window: id,
+                area: frame,
+            });
+            // The app answered for a place of the window between these two.
+            let back = |place: &Rect, then: Rect| place.moved(frame.x - then.x, frame.y - then.y);
+            return place.map(|place| vec![back(&place, before).hull(&back(&place, after))]);
+        }
         let mut places = if is_hidden {
             Some(Vec::new())
         } else {
@@ -339,6 +390,37 @@ impl TextReader for Reader {
     fn vague(&self) -> Vec<Vague> {
         let windows = self.shown.iter();
         windows.flat_map(|window| &window.vague).copied().collect()
+    }
+
+    fn places(&mut self) -> Vec<Places> {
+        mem::take(&mut *self.places.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Notes where the windows are until `stop` is set.
+fn note_places(places: &Mutex<Vec<Places>>, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        let asked = Instant::now();
+        if let Some(frames) = screen::frames() {
+            let answered = Instant::now();
+            let windows = frames.into_iter().map(|(id, frame)| (id.into(), frame));
+            let mut places = places.lock().unwrap_or_else(PoisonError::into_inner);
+            if places.len() >= MOST_PLACES {
+                places.drain(..MOST_PLACES / 2);
+            }
+            places.push(Places {
+                asked,
+                answered,
+                windows: windows.collect(),
+            });
+        }
+        thread::sleep(NOTE_PLACES);
     }
 }
 
@@ -418,11 +500,24 @@ impl Reader {
     }
 
     /// Numbers the pieces of a window. `elements` holds the numbers from the reading before.
-    fn runs(&mut self, pieces: Vec<Piece>, elements: &HashMap<Element, u64>) -> Vec<Run> {
+    /// `moved` is how far the window went back while it was read.
+    fn runs(
+        &mut self,
+        pieces: Vec<Piece>,
+        elements: &HashMap<Element, u64>,
+        moved: (f64, f64),
+    ) -> Vec<Run> {
         let window = self.shown.len();
         pieces
             .into_iter()
             .map(|piece| {
+                // A page says where its texts are for the place of the window at that moment.
+                let frame = match piece.page {
+                    Some(_) if piece.frame.is_usable() => {
+                        piece.frame.hull(&piece.frame.moved(moved.0, moved.1))
+                    }
+                    _ => piece.frame,
+                };
                 let number = self.elements.entry(piece.element.clone());
                 let number = *number.or_insert_with_key(|element| {
                     elements.get(element).copied().unwrap_or_else(|| {
@@ -433,7 +528,7 @@ impl Reader {
                 let run = Run {
                     id: RunId(self.latest.len() as u32),
                     text: piece.text.clone(),
-                    frame: piece.frame,
+                    frame,
                     password: piece.password,
                     label: piece.label.clone(),
                     element: Some(number),

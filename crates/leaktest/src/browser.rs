@@ -162,7 +162,7 @@ impl Browser {
         let result = self.call(
             &session,
             "Runtime.evaluate",
-            json!({ "expression": script }),
+            json!({ "expression": script, "userGesture": true }),
         )?;
         match result.get("exceptionDetails") {
             Some(details) => Err(format!("the test page failed: {details}").into()),

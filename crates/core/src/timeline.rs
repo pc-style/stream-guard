@@ -4,10 +4,11 @@ use std::{
         hash_map::Entry::{Occupied, Vacant},
     },
     ops::RangeInclusive,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use crate::{Cover, CoverReason, CoverSet, Moved, Rect, SeenWindow};
+use crate::{Cover, CoverReason, CoverSet, Moved, Places, Rect, SeenWindow};
 
 /// How far a secret may have scrolled when nothing says how far. Larger than any desktop.
 const ANY_DISTANCE: f64 = 100_000.0;
@@ -29,6 +30,21 @@ const PLACES_BEHIND: Duration = Duration::from_millis(520);
 /// How far outside its frame a window may show something. Frames are rounded, and some leave out
 /// the window's border.
 const BORDER: f64 = 4.0;
+
+/// How long before and after its capture time a frame can show a window where the system had it.
+/// While Chrome dragged its window on a Mac, it was from 24 ms before to 2 ms after, also with a
+/// busy processor. But macOS 27 can hold back a change on a still screen, and the frame with the
+/// next one then comes under its time. The capture accepts pixels that are up to 50 ms newer.
+const SHOWN_BEFORE: Duration = Duration::from_millis(40);
+const SHOWN_AFTER: Duration = Duration::from_millis(52);
+
+/// Places of windows noted further apart than this say too little about where they were between.
+const NOTED_APART: Duration = Duration::from_millis(30);
+
+/// How far from where it was while its window stood still a reader may locate a secret while the
+/// window moves, and the secret still counts as moving along. On a Mac, Chrome's places were up to
+/// about 50 points off then, because it answers for its own idea of where its window is.
+const CARRIED: f64 = 64.0;
 
 /// How much of a window can be its own bars above or beside what scrolls, such as the tabs and the
 /// address of a browser.
@@ -57,6 +73,112 @@ pub struct Timeline {
     tracks: HashMap<u64, Track>,
     /// The windows that the latest reading couldn't read.
     unread: HashMap<u64, Unread>,
+    /// Where the windows were between two moments, oldest first. Places that stay the same are
+    /// shared.
+    places: VecDeque<Noted>,
+    /// The covers of each window in the latest reading during which it stood still, of those that
+    /// were forgotten.
+    still: HashMap<u64, Inside>,
+}
+
+/// When the system was asked where the windows were, when it answered, and their frames.
+type Noted = (Instant, Instant, Arc<[(u64, Rect)]>);
+
+/// The covers of a window that only moved around a frame, where the window was then.
+struct Carried {
+    covers: Vec<Cover>,
+    vague: Vec<Cover>,
+}
+
+/// The covers of a window in one reading, relative to the window.
+struct Inside {
+    frame: Rect,
+    covers: Vec<Cover>,
+    vague: Vec<Cover>,
+    out_of_view: Vec<Cover>,
+}
+
+impl Inside {
+    /// `None` when the reading doesn't have the window at a known place with the size of `size`.
+    fn of(reading: &Entry, id: u64, size: &Rect) -> Option<Self> {
+        let window = reading.windows.iter().find(|w| w.id == id)?;
+        let frame = window.frame;
+        let is_same_size = (frame.w - size.w).abs() < 0.5 && (frame.h - size.h).abs() < 0.5;
+        if window.desktop.is_some() || !frame.is_usable() || !is_same_size {
+            return None;
+        }
+        let inside = |covers: &[Cover]| -> Option<Vec<Cover>> {
+            let mut inside = Vec::new();
+            for cover in covers.iter().filter(|c| c.window == id) {
+                if !cover.rect.is_usable() {
+                    return None;
+                }
+                inside.push(Cover {
+                    rect: cover.rect.moved(-frame.x, -frame.y),
+                    ..cover.clone()
+                });
+            }
+            inside.sort_by(|a, b| {
+                (a.key.cmp(&b.key))
+                    .then(a.rect.y.total_cmp(&b.rect.y))
+                    .then(a.rect.x.total_cmp(&b.rect.x))
+            });
+            Some(inside)
+        };
+        Some(Self {
+            frame,
+            covers: inside(&reading.covers)?,
+            vague: inside(&reading.vague)?,
+            out_of_view: inside(&reading.out_of_view)?,
+        })
+    }
+
+    /// Whether the reader found the window moving, so that all of it is doubtful.
+    fn is_moving(&self) -> bool {
+        let all = Rect::new(0.0, 0.0, self.frame.w, self.frame.h);
+        self.vague
+            .iter()
+            .any(|vague| is_alike(&vague.rect, &all, 0.5))
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        let lists = [&self.covers, &self.vague, &self.out_of_view];
+        let others = [&other.covers, &other.vague, &other.out_of_view];
+        lists.iter().zip(others).all(|(a, b)| are_alike(a, b, 0.5))
+    }
+
+    /// The same secrets as `still`, which was read while the window stood still, each in nearly
+    /// the same place or anywhere in the window.
+    fn is_near(&self, still: &Self) -> bool {
+        let all = Rect::new(0.0, 0.0, self.frame.w, self.frame.h);
+        let vague = self.vague.iter().filter(|v| !is_alike(&v.rect, &all, 0.5));
+        let vague: Vec<Cover> = vague.cloned().collect();
+        let covers = |covers: &[Cover]| -> Vec<Cover> {
+            let mut covers = covers.to_vec();
+            covers.sort_by_key(|cover| cover.key);
+            covers
+        };
+        let (mine, theirs) = (covers(&self.covers), covers(&still.covers));
+        let is_near = |(a, b): (&Cover, &Cover)| {
+            a.key == b.key && (a.anywhere || is_alike(&a.rect, &b.rect, CARRIED))
+        };
+        mine.len() == theirs.len()
+            && mine.iter().zip(&theirs).all(is_near)
+            && are_alike(&vague, &still.vague, CARRIED)
+            && are_alike(&self.out_of_view, &still.out_of_view, CARRIED)
+    }
+}
+
+fn are_alike(a: &[Cover], b: &[Cover], slack: f64) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.key == b.key && a.anywhere == b.anywhere && is_alike(&a.rect, &b.rect, slack)
+        })
+}
+
+fn is_alike(a: &Rect, b: &Rect, slack: f64) -> bool {
+    let sides = a.ways_to(b);
+    sides.iter().all(|side| side.abs() <= slack)
 }
 
 /// A window that can't be read at the moment.
@@ -92,6 +214,8 @@ struct Entry {
     paths: Vec<Cover>,
     /// Places where a secret turned up without having scrolled there.
     arrivals: Vec<Cover>,
+    /// Secrets that turned up because someone typed on or shortened one that was covered before.
+    retyped: Vec<Cover>,
     /// One cover of each window in which secrets may have been anywhere since the reading before.
     unsure: Vec<Cover>,
 }
@@ -131,6 +255,7 @@ impl Timeline {
             moved: set.moved,
             paths: Vec::new(),
             arrivals: Vec::new(),
+            retyped: Vec::new(),
             unsure: Vec::new(),
         };
         // The first reading has nothing to be compared with, and no frame before it is checked.
@@ -147,10 +272,31 @@ impl Timeline {
             entry.stretch(&turn);
         }
         self.doubt(&mut entry);
+        self.still
+            .retain(|id, _| entry.windows.iter().any(|w| w.id == *id));
         self.readings.push_back(entry);
     }
 
-    /// Forgets every reading, for example after the settings changed.
+    /// Takes note of where the windows were. See [`crate::TextReader::places`].
+    pub fn note_places(&mut self, places: Vec<Places>) {
+        for Places {
+            asked,
+            answered,
+            windows,
+        } in places
+        {
+            let last = self.places.back();
+            if last.is_some_and(|(last, _, _)| asked < *last) {
+                continue;
+            }
+            let same = last.filter(|(_, _, last)| **last == *windows);
+            let windows = same.map_or_else(|| Arc::from(windows), |(_, _, last)| Arc::clone(last));
+            self.places.push_back((asked, answered, windows));
+        }
+    }
+
+    /// Forgets every reading, for example after the settings changed. Where windows were stays
+    /// true.
     pub fn clear(&mut self) {
         self.readings.clear();
         self.tracks.clear();
@@ -178,13 +324,15 @@ impl Timeline {
                 let secrets = reading.covers.iter().filter(|c| !is_window(c));
                 let secrets = secrets.chain(&reading.out_of_view);
                 let secrets = secrets.filter(|c| seen.insert(c.window));
-                let whole = |cover| self.whole_window(cover, &reading.windows, before..=after);
+                let whole =
+                    |cover| self.whole_window(cover, &reading.windows, before..=after, captured);
                 covers.extend(secrets.flat_map(whole));
             }
         }
         let settled = settled.unwrap_or(self.readings.len());
         for reading in self.readings.range(before + 1..=last) {
-            let whole = |cover| self.whole_window(cover, &reading.windows, before..=after);
+            let whole =
+                |cover| self.whole_window(cover, &reading.windows, before..=after, captured);
             covers.extend(reading.unsure.iter().flat_map(whole));
         }
         // A secret can move in there without any reading knowing.
@@ -195,11 +343,21 @@ impl Timeline {
                 covers.extend_from_slice(&reading.paths);
             } else if i <= settled {
                 // The system itself says where windows are, without that wait.
-                covers.extend(reading.paths.iter().filter(|c| !is_window(c)).cloned());
-            } else {
+                let paths = reading.paths.iter().filter(|c| !is_window(c));
+                covers.extend(paths.filter(|c| self.has(after, c)).cloned());
+            }
+            if i > after {
                 covers.extend_from_slice(&reading.arrivals);
+                // Its end can have been deleted and typed again, and no reading may have seen it
+                // before that. The first one with what was left can be newer than the frame.
+                let was_there = |c: &&Cover| {
+                    let mut old = self.readings.range(before..=after).flat_map(|r| &r.covers);
+                    old.any(|old| old.window == c.window && !is_window(old) && is_edited(old, c))
+                };
+                covers.extend(reading.retyped.iter().filter(was_there).cloned());
             }
         }
+        self.carry_along(&mut covers, before..=last, captured, true);
         Verdict::Checked(without_repeats(covers))
     }
 
@@ -207,17 +365,39 @@ impl Timeline {
     /// frame. The others are for where one may have been.
     pub fn located(&self, captured: Instant) -> Vec<Cover> {
         let first_from = |time| self.readings.iter().position(|r| r.started >= time);
-        let is_checked = first_from(captured + TEXT_BEHIND).is_some();
-        let Some(before) = self.first_needed(captured).filter(|_| is_checked) else {
+        let (Some(before), Some(after)) = (
+            self.first_needed(captured),
+            first_from(captured + TEXT_BEHIND),
+        ) else {
             return Vec::new();
         };
         // Places can be later than the text, so a reading after the frame may still have an old one.
         let settled = first_from(captured + PLACES_BEHIND).unwrap_or(self.readings.len() - 1);
-        let near = self.readings.range(before..=settled);
-        let near = near.flat_map(|r| &r.covers);
+        let near = self.readings.range(before..=after).flat_map(|r| &r.covers);
+        let late = self
+            .readings
+            .range(after + 1..=settled)
+            .flat_map(|r| &r.covers);
         let later = self.readings.range(before + 1..).flat_map(|r| &r.arrivals);
-        let located = near.chain(later).filter(|cover| !cover.anywhere);
-        without_repeats(located.cloned().collect())
+        let mut located: Vec<Cover> = near
+            .chain(late.chain(later).filter(|c| self.has(after, c)))
+            .cloned()
+            .collect();
+        self.carry_along(&mut located, before..=settled, captured, false);
+        located.retain(|cover| !cover.anywhere);
+        without_repeats(located)
+    }
+
+    /// Whether the reading at `index` has the secret of `cover` anywhere in its window, also out of
+    /// view, or couldn't read that window.
+    ///
+    /// Text is at most `TEXT_BEHIND` late, so a secret that the first reading which started that long
+    /// after a frame doesn't have was not in the frame. Where later readings have it says nothing
+    /// about the frame, except that its beginning may have been typed there. That stays doubtful.
+    fn has(&self, index: usize, cover: &Cover) -> bool {
+        let reading = &self.readings[index];
+        let same = |c: &Cover| c.window == cover.window && (c.key == cover.key || is_window(c));
+        reading.covers.iter().chain(&reading.out_of_view).any(same)
     }
 
     /// The secrets that didn't move around `captured`: the last reading before it and the first one
@@ -264,20 +444,212 @@ impl Timeline {
             })
     }
 
-    /// The windows that were open at `captured`, front to back, from the reading closest to it.
-    /// Parts of the desktop are left out.
+    /// The windows that were open at `captured`, front to back, from the reading closest to it, and
+    /// where the system had them then. Parts of the desktop are left out.
     pub fn windows(&self, captured: Instant) -> Vec<SeenWindow> {
         let distance = |r: &&Entry| r.started.max(captured) - r.started.min(captured);
         let closest = self.readings.iter().min_by_key(distance);
         let windows = closest.into_iter().flat_map(|reading| &reading.windows);
-        windows.filter(|w| w.desktop.is_none()).cloned().collect()
+        let places = self.places.iter().rfind(|(_, at, _)| *at <= captured);
+        let places = places.filter(|(_, at, _)| captured - *at <= NOTED_APART);
+        let place = |id: u64| {
+            let places = places.map(|(_, _, places)| places.iter());
+            places
+                .into_iter()
+                .flatten()
+                .find(|(window, _)| *window == id)
+        };
+        let windows = windows
+            .filter(|w| w.desktop.is_none())
+            .map(|window| SeenWindow {
+                frame: place(window.id).map_or(window.frame, |(_, frame)| *frame),
+                ..window.clone()
+            });
+        windows.collect()
     }
 
     /// Drops readings that no frame captured at or after `oldest` can need.
     pub fn forget_before(&mut self, oldest: Instant) {
         if let Some(first) = self.first_needed(oldest) {
+            for i in 0..first {
+                let reading = &self.readings[i];
+                for window in &reading.windows {
+                    if let Some(inside) = self.still_in(reading, window.id, &window.frame) {
+                        self.still.insert(window.id, inside);
+                    }
+                }
+            }
             self.readings.drain(..first);
         }
+        // The last place before a frame's time counts as well.
+        let from = oldest.checked_sub(SHOWN_BEFORE);
+        let older = |(_, at, _): &&Noted| from.is_some_and(|from| *at < from);
+        let older = self.places.iter().take_while(older).count();
+        self.places.drain(..older.saturating_sub(1));
+    }
+
+    /// Everywhere the system had a window while a frame captured at `captured` may show it, and how
+    /// far it went at most from one note to the next. It can have gone that far past a note before it
+    /// turned round. `None` when nobody noted that often enough.
+    fn frames_around(&self, id: u64, captured: Instant) -> Option<(Vec<Rect>, f64)> {
+        let from = captured.checked_sub(SHOWN_BEFORE)?;
+        let first = self
+            .places
+            .iter()
+            .rposition(|(_, answered, _)| *answered <= from)?;
+        let to = captured + SHOWN_AFTER;
+        let count = self
+            .places
+            .range(first..)
+            .position(|(asked, _, _)| *asked >= to)?;
+        let near: Vec<_> = self.places.range(first..=first + count).collect();
+        if near
+            .windows(2)
+            .any(|pair| pair[1].1 - pair[0].0 > NOTED_APART)
+        {
+            return None;
+        }
+        let mut frames: Vec<Rect> = Vec::new();
+        let mut step: f64 = 0.0;
+        let mut last: Option<Rect> = None;
+        for (_, _, places) in near {
+            let (_, frame) = places.iter().find(|(window, _)| *window == id)?;
+            // What is anchored elsewhere than the top left moves differently when it gets another size.
+            let other_size =
+                |last: &Rect| (last.w - frame.w).abs() >= 0.5 || (last.h - frame.h).abs() >= 0.5;
+            if !frame.is_usable() || frames.first().is_some_and(other_size) {
+                return None;
+            }
+            if let Some(last) = last.replace(*frame) {
+                step = step
+                    .max((frame.x - last.x).abs())
+                    .max((frame.y - last.y).abs());
+            }
+            if !frames.contains(frame) {
+                frames.push(*frame);
+            }
+        }
+        Some((frames, step))
+    }
+
+    /// Moves the covers of the windows in which nothing but the window moved during the readings
+    /// `around` a frame captured at `captured` to where the system had those windows then. Those
+    /// readings had them elsewhere, and the paths between them lead along the way. `vague` says
+    /// whether `covers` hold the vague places as well.
+    fn carry_along(
+        &self,
+        covers: &mut Vec<Cover>,
+        around: RangeInclusive<usize>,
+        captured: Instant,
+        vague: bool,
+    ) {
+        if self.places.is_empty() {
+            return;
+        }
+        let readings = || self.readings.range(around.clone());
+        let mut windows: Vec<u64> = covers.iter().map(|cover| cover.window).collect();
+        windows.sort_unstable();
+        windows.dedup();
+        for id in windows {
+            let Some(carried) = self.carry(id, around.clone(), captured) else {
+                continue;
+            };
+            let all = readings().flat_map(|r| r.covers.iter().chain(&r.vague).chain(&r.paths));
+            let old: Vec<&Cover> = all.filter(|cover| cover.window == id).collect();
+            covers.retain(|cover| !old.contains(&cover));
+            covers.extend(carried.covers);
+            if vague {
+                covers.extend(carried.vague);
+            }
+        }
+    }
+
+    /// The covers of a window in which nothing but the window moved during the readings `around` a
+    /// frame, where the system had the window then.
+    ///
+    /// They come from the latest reading during which the window stood still, because only then do
+    /// the app's places fit the window's. Every reading around the frame has to have the same,
+    /// relative to the window. One during which the window moved only roughly, but it makes all of
+    /// the window doubtful, so that nothing of it is shown from the frame itself. Only what
+    /// `locate` noticed moving doesn't count.
+    fn carry(&self, id: u64, around: RangeInclusive<usize>, captured: Instant) -> Option<Carried> {
+        let (frames, step) = self.frames_around(id, captured)?;
+        let size = frames.first()?;
+        let mut recent = self.readings.range(..=*around.end()).rev();
+        let anchor = recent.find_map(|reading| self.still_in(reading, id, size));
+        let anchor = anchor.as_ref().or_else(|| self.still.get(&id))?;
+        if (anchor.frame.w - size.w).abs() >= 0.5 || (anchor.frame.h - size.h).abs() >= 0.5 {
+            return None;
+        }
+        let mut moved = false;
+        for reading in self.readings.range(around) {
+            let inside = Inside::of(reading, id, size)?;
+            if reading.moved.iter().any(|moved| moved.window == id) {
+                return None;
+            }
+            if inside.is_same(anchor) {
+                continue;
+            }
+            let is_lost = inside.covers.iter().all(|cover| cover.anywhere);
+            let is_still = self.stood_still(reading, id, &inside.frame);
+            if !(inside.is_moving() || is_lost && !is_still) || !inside.is_near(anchor) {
+                return None;
+            }
+            moved = true;
+        }
+        let carried = |covers: &[Cover]| -> Vec<Cover> {
+            let carried = covers.iter().map(|cover| {
+                let places = frames.iter().map(|f| cover.rect.moved(f.x, f.y));
+                let rect = places.reduce(|a, b| a.hull(&b)).unwrap_or(cover.rect);
+                Cover {
+                    rect: rect.inflated(step),
+                    ..cover.clone()
+                }
+            });
+            carried.collect()
+        };
+        let mut vague = anchor.vague.clone();
+        if moved && let Some(example) = anchor.covers.first() {
+            vague.push(Cover {
+                rect: Rect::new(0.0, 0.0, size.w, size.h).inflated(BORDER),
+                ..example.clone()
+            });
+        }
+        Some(Carried {
+            covers: carried(&anchor.covers),
+            vague: carried(&vague),
+        })
+    }
+
+    /// The covers of a window with the size of `size` in a reading during which it stood still.
+    fn still_in(&self, reading: &Entry, id: u64, size: &Rect) -> Option<Inside> {
+        let inside = Inside::of(reading, id, size)?;
+        let is_still = !inside.is_moving() && self.stood_still(reading, id, &inside.frame);
+        is_still.then_some(inside)
+    }
+
+    /// Whether the system had a window at `frame` all the time while a reading read it.
+    fn stood_still(&self, reading: &Entry, id: u64, frame: &Rect) -> bool {
+        let first = self
+            .places
+            .iter()
+            .rposition(|(_, answered, _)| *answered <= reading.started);
+        let Some(first) = first else {
+            return false;
+        };
+        let mut previous: Option<Instant> = None;
+        for (asked, answered, places) in self.places.range(first..) {
+            let is_gap = previous.is_some_and(|previous| *answered - previous > NOTED_APART);
+            let place = places.iter().find(|(window, _)| *window == id);
+            if is_gap || place.map(|place| place.1) != Some(*frame) {
+                return false;
+            }
+            if *asked >= reading.finished {
+                return true;
+            }
+            previous = Some(*asked);
+        }
+        false
     }
 
     /// Covers a whole window, everywhere it was in the readings around a frame. Nothing when it is
@@ -287,6 +659,7 @@ impl Timeline {
         example: &Cover,
         later: &[SeenWindow],
         around: RangeInclusive<usize>,
+        captured: Instant,
     ) -> Vec<Cover> {
         let is_it = |w: &&SeenWindow| w.id == example.window;
         let around = self.readings.range(around).flat_map(|r| &r.windows);
@@ -296,7 +669,14 @@ impl Timeline {
         }
         let frames = around.iter().filter(|w| w.desktop.is_none());
         let frames = frames.map(|w| w.frame).filter(Rect::is_usable);
-        let whole = frames.reduce(|a, b| a.hull(&b));
+        let mut whole = frames.reduce(|a, b| a.hull(&b));
+        // Then it is known where it was meanwhile.
+        if whole.is_some()
+            && let Some((frames, step)) = self.frames_around(example.window, captured)
+        {
+            let frames = frames.into_iter().map(|frame| frame.inflated(step));
+            whole = frames.reduce(|a, b| a.hull(&b));
+        }
         // The wallpaper is as large as the screen. All of it would hide the windows in front.
         let desktop = around.iter().filter_map(|w| w.desktop.as_ref()).flatten();
         let mut rects: Vec<Rect> = desktop.copied().chain(whole).collect();
@@ -459,7 +839,14 @@ impl Entry {
                     } else {
                         unseen_paths(cover, &gone, came_from, moved(cover), dragged, room(cover))
                     };
-                    (paths, true)
+                    // Typed on or shortened where the reading before covered the rest, so its
+                    // beginning wasn't visible before.
+                    let was_covered = |old: &&Cover| edited.contains(*old) && is_edited(old, cover);
+                    let is_retyped = edited.contains(cover) && gone.iter().any(was_covered);
+                    if is_retyped {
+                        self.retyped.push(cover.clone());
+                    }
+                    (paths, !is_retyped)
                 }
             };
             self.paths.extend(paths.into_iter().map(|rect| Cover {
@@ -2080,6 +2467,148 @@ mod tests {
         }
     }
 
+    /// The reading at 400 is the first that started late enough after the frame at 200, and it doesn't
+    /// have the address. So it wasn't in that frame, and later readings say nothing about where.
+    #[test]
+    fn a_secret_that_turned_up_after_a_frame_is_only_doubtful_there() {
+        let room = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let new = secret(2, 50.0, 300.0);
+        let below = Rect::new(50.0, 500.0, 100.0, 16.0);
+        let zero = Instant::now();
+        let located = |timeline: &Timeline, at| -> Vec<Rect> {
+            timeline
+                .located(zero + ms(at))
+                .iter()
+                .map(|c| c.rect)
+                .collect()
+        };
+        let then = |second: &[Cover]| {
+            let readings: Vec<(u64, u64, &[Cover])> = [0, 200, 400, 600, 800, 1000]
+                .into_iter()
+                .map(|at| {
+                    (
+                        at,
+                        at + 10,
+                        if at == 400 {
+                            second
+                        } else if at < 600 {
+                            &[][..]
+                        } else {
+                            slice::from_ref(&new)
+                        },
+                    )
+                })
+                .collect();
+            timeline_with(zero, &[seen(1, room)], &readings)
+        };
+        let timeline = then(&[]);
+        // Its beginning may have been typed there, so it stays covered where it is.
+        assert!(hides(&rects(&timeline, zero + ms(200)), new.rect));
+        assert_eq!(located(&timeline, 200), []);
+        // Nothing says where it came from, but not in that frame.
+        assert!(!touches(&rects(&timeline, zero + ms(200)), below));
+        // The reading at 600 is the first one late enough for the frame at 450.
+        assert_eq!(located(&timeline, 450), [new.rect]);
+        assert!(touches(&rects(&timeline, zero + ms(450)), below));
+
+        // A window that the reading at 400 couldn't read may have had it.
+        let timeline = then(&[window(9, 0.0, 0.0)]);
+        assert_eq!(located(&timeline, 200), [new.rect]);
+    }
+
+    /// Someone types on an address after its beginning was found. What is typed later wasn't there
+    /// before, but the beginning was visible before anything found it.
+    #[test]
+    fn what_is_typed_on_is_covered_only_from_the_reading_before() {
+        let room = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let short = wide_secret(1, 50.0, 100.0, 40.0);
+        let long = wide_secret(2, 50.0, 100.0, 60.0);
+        let zero = Instant::now();
+        let mut timeline = Timeline::new();
+        for (started, covers, edited) in [
+            (0, vec![], vec![]),
+            (500, vec![], vec![]),
+            (1500, vec![short.clone()], vec![short.clone()]),
+            (2500, vec![long.clone()], vec![short.clone(), long.clone()]),
+            (3500, vec![long.clone()], vec![]),
+        ] {
+            timeline.push(CoverSet {
+                started: zero + ms(started),
+                asked: zero + ms(started),
+                finished: zero + ms(started + 10),
+                windows: vec![seen(1, room)],
+                covers,
+                out_of_view: Vec::new(),
+                edited,
+                moved: Vec::new(),
+                vague: Vec::new(),
+            });
+        }
+        let typed_on = Rect::new(95.0, 100.0, 15.0, 16.0);
+        for at in [200, 600, 1200] {
+            let covers = rects(&timeline, zero + ms(at));
+            assert!(hides(&covers, short.rect), "{at}");
+            // Between the readings at 500 and 1500, more can have been there and deleted again.
+            assert_eq!(touches(&covers, typed_on), at > 500, "{at}");
+            let located = timeline.located(zero + ms(at));
+            assert!(
+                !located.iter().any(|c| touches(&[c.rect], typed_on)),
+                "{at}"
+            );
+        }
+        assert!(hides(&rects(&timeline, zero + ms(2000)), long.rect));
+    }
+
+    /// The end of an address is deleted right after a frame and typed again later. No reading saw it
+    /// before that.
+    #[test]
+    fn what_was_deleted_and_typed_again_is_covered_before_that() {
+        let room = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let short = wide_secret(1, 50.0, 100.0, 40.0);
+        let long = wide_secret(2, 50.0, 100.0, 60.0);
+        let zero = Instant::now();
+        // The frame is at 1000. The first reading that knows all places in it starts at 1550. What is
+        // left can be found long before the frame, right before it or right after it.
+        let found = [0, 950, 1050];
+        for (found, again) in found.into_iter().flat_map(|f| [(f, 1300), (f, 1700)]) {
+            let mut timeline = Timeline::new();
+            for started in (0..=3000).step_by(50) {
+                let covers = match started {
+                    _ if started < found => Vec::new(),
+                    _ if started < again => vec![short.clone()],
+                    _ => vec![long.clone()],
+                };
+                let edited = match started {
+                    _ if started == again => vec![short.clone(), long.clone()],
+                    _ if started == found => vec![short.clone()],
+                    _ => Vec::new(),
+                };
+                timeline.push(CoverSet {
+                    started: zero + ms(started),
+                    asked: zero + ms(started),
+                    finished: zero + ms(started + 10),
+                    windows: vec![seen(1, room)],
+                    covers,
+                    out_of_view: Vec::new(),
+                    edited,
+                    moved: Vec::new(),
+                    vague: Vec::new(),
+                });
+            }
+            let covers = rects(&timeline, zero + ms(1000));
+            assert!(
+                hides(&covers, long.rect),
+                "found at {found}, typed again at {again}"
+            );
+            // It may not have been there, so what looks as before still shows.
+            let located = timeline.located(zero + ms(1000));
+            assert!(
+                located.iter().all(|c| c.rect == short.rect),
+                "{found}, {again}"
+            );
+        }
+    }
+
     /// The address is also in the page's header, so its key is nothing new. It is first found in
     /// a list of suggestions, and picking it moves it to the field where it was being typed.
     #[test]
@@ -2414,5 +2943,119 @@ mod tests {
         };
         let covers = Slow::new(&[&[secret(1, 50.0, 100.0)], &[renamed]]);
         assert_eq!(covers.after(0), [Rect::new(50.0, 90.0, 100.0, 26.0)]);
+    }
+
+    /// A window 800 wide that stands at x 0, is dragged to x 400 from 100 to 500 ms, and stands
+    /// there again. The system notes where it is every 5 ms, and one reading starts every 100 ms.
+    /// Readings while it moves have the secret about where the window was, and doubt all of it.
+    fn dragged(zero: Instant, place: impl Fn(u64) -> Option<Rect>) -> Timeline {
+        let x = |t: u64| t.clamp(100, 500) as f64 - 100.0;
+        let frame = |t: u64| Rect::new(x(t), 0.0, 800.0, 600.0);
+        let mut timeline = Timeline::new();
+        for at in (0..1200).step_by(5) {
+            let windows = place(at).map(|frame| (1, frame)).into_iter().collect();
+            let at = zero + ms(at);
+            timeline.note_places(vec![Places {
+                asked: at,
+                answered: at,
+                windows,
+            }]);
+        }
+        for started in (0..1200).step_by(100) {
+            let window = frame(started);
+            let is_moving = (100..500).contains(&started);
+            let vague = is_moving.then_some(Vague {
+                window: 1,
+                area: window,
+            });
+            timeline.push(CoverSet {
+                started: zero + ms(started),
+                asked: zero + ms(started),
+                finished: zero + ms(started + 20),
+                windows: vec![seen(1, window)],
+                covers: vec![secret(1, window.x + 100.0, 100.0)],
+                out_of_view: Vec::new(),
+                edited: Vec::new(),
+                moved: Vec::new(),
+                vague: vague.into_iter().collect(),
+            });
+        }
+        timeline
+    }
+
+    #[test]
+    fn covers_move_along_with_a_dragged_window() {
+        let zero = Instant::now();
+        let x = |t: u64| t.clamp(100, 500) as f64 - 100.0;
+        let timeline = dragged(zero, |t| Some(Rect::new(x(t), 0.0, 800.0, 600.0)));
+        // At 300 the window is at 200, so the secret is at 300.
+        let covers = rects(&timeline, zero + ms(300));
+        assert!(hides(&covers, Rect::new(300.0, 100.0, 100.0, 16.0)));
+        // Readings had the window further left, but it can't be there in this frame.
+        assert!(!touches(&covers, Rect::new(60.0, 400.0, 10.0, 10.0)));
+        assert!(!touches(&covers, Rect::new(120.0, 100.0, 10.0, 16.0)));
+        let located = timeline.located(zero + ms(300));
+        assert!(
+            located
+                .iter()
+                .any(|c| c.rect.holds(&Rect::new(300.0, 100.0, 100.0, 16.0)))
+        );
+    }
+
+    /// The first frame after the screen stood still can have pixels that are 50 ms newer than its
+    /// time says.
+    #[test]
+    fn the_edge_of_a_dragged_window_is_covered_in_a_frame_that_is_newer_than_its_time() {
+        let zero = Instant::now();
+        let x = |t: u64| t.clamp(100, 500) as f64 - 100.0;
+        let timeline = dragged(zero, |t| Some(Rect::new(x(t), 0.0, 800.0, 600.0)));
+        let edge = Rect::new(x(350) + 800.0 - 18.0, 300.0, 18.0, 16.0);
+        assert!(hides(&rects(&timeline, zero + ms(300)), edge));
+    }
+
+    #[test]
+    fn a_dragged_window_is_covered_where_it_may_have_been_when_places_are_unsure() {
+        let zero = Instant::now();
+        let x = |t: u64| t.clamp(100, 500) as f64 - 100.0;
+        let old = Rect::new(60.0, 400.0, 10.0, 10.0);
+        // Nobody noted where it was for a while.
+        let late = dragged(zero, |t| {
+            let frame = Rect::new(x(t), 0.0, 800.0, 600.0);
+            (!(250..300).contains(&t)).then_some(frame)
+        });
+        assert!(touches(&rects(&late, zero + ms(300)), old));
+        // It got another size meanwhile.
+        let resized = dragged(zero, |t| {
+            let width = if t < 280 { 800.0 } else { 820.0 };
+            Some(Rect::new(x(t), 0.0, width, 600.0))
+        });
+        assert!(touches(&rects(&resized, zero + ms(300)), old));
+        // It turned round between two notes, which the step between them allows for.
+        let turned = dragged(zero, |t| {
+            let x = if (295..300).contains(&t) {
+                x(t) + 30.0
+            } else {
+                x(t)
+            };
+            Some(Rect::new(x, 0.0, 800.0, 600.0))
+        });
+        let covers = rects(&turned, zero + ms(300));
+        assert!(hides(&covers, Rect::new(300.0, 100.0, 130.0, 16.0)));
+        // It is shaken. The longest step starts where it had been before.
+        let shaken = dragged(zero, |t| {
+            let x = match t {
+                290 | 300 => 200.0,
+                295 => 250.0,
+                305 => 300.0,
+                310 => 280.0,
+                315 => 260.0,
+                320 => 240.0,
+                _ => x(t),
+            };
+            Some(Rect::new(x, 0.0, 800.0, 600.0))
+        });
+        // The furthest place noted ends at 1100.
+        let covers = rects(&shaken, zero + ms(300));
+        assert!(hides(&covers, Rect::new(1100.0, 300.0, 95.0, 16.0)));
     }
 }

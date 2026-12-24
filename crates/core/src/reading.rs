@@ -31,6 +31,21 @@ pub trait TextReader {
     fn vague(&self) -> Vec<Vague> {
         Vec::new()
     }
+
+    /// Where the windows were since the last call, oldest first. Readers that can find that out far
+    /// more often than they read text report it, so that covers can move along with a window.
+    fn places(&mut self) -> Vec<Places> {
+        Vec::new()
+    }
+}
+
+/// Where the windows were at one moment between asking the system and its answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Places {
+    pub asked: Instant,
+    pub answered: Instant,
+    /// The [`WindowReading::id`] and frame of each window.
+    pub windows: Vec<(u64, Rect)>,
 }
 
 /// An area that a located text can be anywhere in. A text behind a bar at the top of a page can move

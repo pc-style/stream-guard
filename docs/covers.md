@@ -27,8 +27,8 @@ These can still show in the picture that viewers get:
 - Names, street addresses, and passwords or codes with nothing next to them that says what they are. Add the ones that matter as phrases.
 - The beginning of something you type slowly, until there is enough of it to recognise. In a test with 0.2 seconds per key, four letters of an email address showed for 0.7 seconds.
 - A secret that a code editor colours in several pieces, until you have typed all of it.
-- Some digits of a number while a long list of similar numbers scrolls, because places that can't be checked are filled in with text that looks like them.
-- Text that flashes up for less than about a tenth of a second. While an app is slow to answer, that can be up to a second.
+- Some digits of a number while a long list of similar numbers scrolls, because places that can't be checked are filled in with text that looks like them. On a busy Mac, the first eight digits of a card number that was pasted below similar ones also showed for less than a tenth of a second, in 2 of 8 tests.
+- Text that flashes up for less than about a fifth of a second. In a test on Linux with 355 flashes of a tenth of a second, two secrets showed. While an app is slow to answer, that can be up to a second.
 - Text in an app that takes more than half a second to report that it moved.
 - With the shortest delay of one second, parts of a secret while a page scrolls fast. In a test, two letters showed for one frame in 180 scrolls. With two seconds, none did.
 - Text that a web page in Chrome, Edge or a similar browser swaps in without an animation, such as the next slide of a simple carousel.
