@@ -9,8 +9,8 @@ use std::{
 };
 
 use pii_guard_core::{
-    Ahead, Config, Cover, CoverReason, CoverSet, DelayBuffer, Filler, Frame, OnSecret, ReadError,
-    ReadRequest, Rect, SeenWindow, Timeline, Verdict, paint_all, paint_covers,
+    Ahead, Config, Cover, CoverReason, CoverSet, DelayBuffer, Filler, Frame, OnSecret, Places,
+    ReadError, ReadRequest, Rect, SeenWindow, Timeline, Verdict, paint_all, paint_covers,
 };
 
 use crate::{CaptureError, Display, Output, State, Why, reading::longest_pause};
@@ -177,6 +177,11 @@ impl Pipeline {
             self.timeline.forget_before(oldest);
         }
         self.timeline.push(set);
+    }
+
+    /// Takes note of where the windows were, whatever the rules.
+    pub(crate) fn places(&mut self, places: Vec<Places>) {
+        self.timeline.note_places(places);
     }
 
     pub(crate) fn reading_failed(&mut self, error: ReadError) {

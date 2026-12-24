@@ -22,8 +22,8 @@ pub use frame::Frame;
 pub use geometry::Rect;
 pub use paint::{paint_all, paint_covers};
 pub use reading::{
-    Content, Moved, ReadError, ReadRequest, Reading, Run, RunId, TextReader, Unreadable, Vague,
-    WindowReading,
+    Content, Moved, Places, ReadError, ReadRequest, Reading, Run, RunId, TextReader, Unreadable,
+    Vague, WindowReading,
 };
 pub use scan::Scanner;
 pub use timeline::{Timeline, Verdict};
