@@ -9,3 +9,4 @@ dist/
 site/detector/target
 node_modules
 .wrangler/
+site/docs/.blume/

@@ -1,7 +1,8 @@
-// Puts the website together in dist/: the files in public/, the OBS guide from docs/obs.md, and
-// the app's detector as WebAssembly for the demo.
+// Puts the website together in dist/: the files in public/, the docs in ../docs, and the app's
+// detector as WebAssembly for the demo.
 import { execFileSync } from "node:child_process";
-import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, cpSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { marked } from "marked";
 
 process.chdir(import.meta.dirname);
@@ -9,7 +10,7 @@ const read = path => readFileSync(path, "utf8");
 
 const footer = `<footer><nav class="page" aria-label="More">
  <span>PII Guard is free, open source and made by <a class="link" href="https://pcstyle.dev">pcstyle</a></span>
- <a href="/obs">OBS guide</a>
+ <a href="/docs">Docs</a>
  <a href="https://github.com/pc-style/stream-guard/issues">Report a problem</a>
  <a href="/credits">Credits</a>
 </nav></footer>`;
@@ -54,30 +55,32 @@ ${footer.replace('class="page"', 'class="page doc"')}
 `);
 }
 
-// Headings get the same anchors as on GitHub, and wide tables scroll on phones.
-marked.use({
-  renderer: {
-    heading({ tokens, depth, text }) {
-      const id = text.toLowerCase().replace(/[^\w\- ]/g, "").replaceAll(" ", "-");
-      return `<h${depth} id="${id}">${this.parser.parseInline(tokens)}</h${depth}>\n`;
-    },
-  },
-  hooks: {
-    postprocess: html => html.replaceAll("<table>", '<div class="wide"><table>').replaceAll("</table>", "</table></div>"),
-  },
-});
-
 rmSync("dist", { recursive: true, force: true });
 cpSync("public", "dist", { recursive: true });
 writeFileSync("dist/index.html", home.replace("<!-- footer -->", footer));
 
-const film = '<video class="film" controls preload="none" playsinline poster="/video/obs.jpg" src="/video/obs.mp4" aria-label="Setting up PII Guard in OBS"></video>';
-page("obs", "PII Guard in OBS", "Add PII Guard to OBS, check that it covers your private text, and match your sound and camera.",
-  marked.parse(read("../docs/obs.md").replace(/(\w)'(\w)/g, "$1’$2")).replace("</h1>", `</h1>\n${film}`),
-  "share-obs.png", "An email address typed into a form, and OBS showing the same form with the address covered");
 page("credits", "Credits | PII Guard", "Who made the pictures, icons and fonts on this website.", marked.parse(read("credits.md")));
 
 page("404", "Page not found | PII Guard", "This page does not exist.", '<h1>There is no such page</h1>\n<p><a href="/">Go to the start page</a></p>');
 
 execFileSync("cargo", ["build", "--release", "--locked", "--target", "wasm32-unknown-unknown"], { cwd: "detector", stdio: "inherit" });
 cpSync("detector/target/wasm32-unknown-unknown/release/pii_guard_site_detector.wasm", "dist/detector.wasm");
+
+// The docs run a few scripts that are written into their pages. Only exactly those are allowed.
+if (!existsSync("docs/node_modules")) execFileSync("npm", ["ci"], { cwd: "docs", stdio: "inherit" });
+execFileSync("npm", ["run", "build"], { cwd: "docs", stdio: "inherit" });
+cpSync("docs/dist", "dist/docs", { recursive: true, filter: file => !/_headers$|vercel\.json$|robots\.txt$/.test(file) });
+const scripts = new Set();
+for (const file of readdirSync("dist/docs", { recursive: true }).filter(file => file.endsWith(".html"))) {
+  for (const [, code] of read(`dist/docs/${file}`).matchAll(/<script(?![^>]*(?: src=| type="application\/))[^>]*>([^]*?)<\/script>/g)) {
+    scripts.add(`'sha256-${createHash("sha256").update(code).digest("base64")}'`);
+  }
+}
+const policy = read("public/_headers").match(/Content-Security-Policy: (.*)/)[1];
+const headers = read("docs/dist/_headers").replace("/docs/*\n  X-Powered-By: Blume\n", "");
+appendFileSync("dist/_headers", `
+/docs/*
+  ! Content-Security-Policy
+  Content-Security-Policy: ${policy.replace("script-src 'self'", `script-src 'self' ${[...scripts].join(" ")}`)}
+
+${headers}`);

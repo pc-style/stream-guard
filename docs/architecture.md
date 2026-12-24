@@ -1,4 +1,9 @@
-# How PII Guard works
+---
+title: How PII Guard works
+description: For developers. How a frame is delayed, read, covered and tested.
+sidebar:
+  label: How it works
+---
 
 PII Guard shows a delayed copy of the screen with private text covered. The delay gives it time to read the screen after each frame was captured and before anyone sees that frame.
 

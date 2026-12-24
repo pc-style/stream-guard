@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "blume build",
+    "dev": "blume dev"
+  },
+  "devDependencies": {
+    "blume": "^2.3.2"
+  }
+}
