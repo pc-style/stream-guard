@@ -2,6 +2,10 @@
 
 Notable changes are documented here.
 
+## Unreleased
+
+- On a Mac, a row with a secret that you held under your mouse while the page scrolled could be taken for one behind a bar at the top. Then the secret showed. This was rare, and more likely on a busy computer.
+
 ## 2.0.5
 
 - When you drag a row or a card with a secret, one cover can now move along with the secret. Before, blocks of the page around it were covered too.
