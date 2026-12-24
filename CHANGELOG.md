@@ -5,6 +5,10 @@ Notable changes are documented here.
 ## Unreleased
 
 - On a Mac, a row with a secret that you held under your mouse while the page scrolled could be taken for one behind a bar at the top. Then the secret showed. This was rare, and more likely on a busy computer.
+- On Linux, a row that a page had scrolled behind a bar at the top could show its secret for up to about three seconds when it came out again. This was rare too.
+- Covers no longer appear on a field, a notification or a new tab before a secret shows up there.
+- On a Mac, covers move along with a window that you drag, instead of staying where it was.
+- On a Mac, a panel that slides away from a secret in Chrome no longer turns most of the window grey. Only the area around the secret stays covered.
 
 ## 2.0.5
 
