@@ -17,7 +17,7 @@ description: The private text PII Guard finds, and what can still show.
 | Passwords | Text next to a word such as "password" |
 | [Your own phrases](app.md#choose-what-to-hide) | Your name, street, a client |
 
-When PII Guard can't check something, it covers it. A window whose text can't be read is covered, and so is the whole picture when a check takes too long.
+When PII Guard can't check something, it covers it. A window whose text can't be read is covered, and so is the whole picture when a check takes too long. What viewers saw in that window before can stay visible where it still looks the same.
 
 ## What it can miss
 

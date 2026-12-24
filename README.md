@@ -47,7 +47,7 @@ The Windows version has only been through automated tests so far, not through re
 
 | Command | What it does |
 | --- | --- |
-| `pii-guard doctor` | Checks permissions, displays, and whether the text of each open app can be read |
+| `pii-guard doctor` | Checks permissions, displays, and whether the text of each open app on the main display can be read |
 | `pii-guard run --record video.mp4` | Protects a display without a window, and records the result |
 | `pii-guard phrases add` | Adds your own word or phrase to hide |
 | `pii-guard check --stdin` | Looks for private text in what you pipe in |

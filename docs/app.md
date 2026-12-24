@@ -5,11 +5,13 @@ description: What each part of the PII Guard window does.
 
 ![PII Guard with a list of open apps, and one of them with its private text covered](images/app.png)
 
-The small picture at the top left is what viewers get. **Open apps** lists the apps on the display you share, with what is covered in each.
+The small picture at the top left is what **Record** saves. The [PII Guard source in OBS](obs.md) makes its own picture with the same settings, except for the delay. **Open apps** lists the apps on the display you share, with what is covered in each.
 
 ## Cover everything
 
-**Cover everything** turns the whole picture grey at once. It stays grey until you choose **Show again**. Use it before you open something you're not sure about.
+**Cover everything** turns the whole picture in the app and in its recording grey. It stays grey until you choose **Show again**. Use it before you open something you're not sure about.
+
+**It does nothing in OBS.** While you stream, switch to a scene without your screen first. When you're done, close what was private and wait longer than your delay before you switch back.
 
 ## Record
 
@@ -31,8 +33,8 @@ Viewers get your screen this much later. PII Guard needs the time to look for pr
 
 **What to hide** lists the kinds of text PII Guard looks for. Switch off what you don't mind showing.
 
-Under **Own phrases**, add anything else that must not show, such as your name, street or a client. Capital letters and accents don't matter, and a phrase is also found inside longer words. The list shows only the first letter of each phrase.
+Under **Own phrases**, add anything else that must not show, such as your name, street or a client. Capital letters and accents don't matter, and a phrase is also found inside longer words. The list never shows more than the first letter of a phrase.
 
 **When private text appears** has two choices. **Cover only the text** is the normal one. **Cover the whole picture** hides everything as soon as something private shows, and waits until you show the picture again.
 
-The app, the [OBS source](obs.md) and the [command line](command-line.md) share these settings.
+The app, the [OBS source](obs.md) and the [command line](command-line.md) share what to hide. The OBS source has a **Delay** of its own in its properties.

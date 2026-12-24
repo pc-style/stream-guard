@@ -11,6 +11,8 @@ export default defineConfig({
   logo: { image: "/icon.svg", text: "PII Guard", href: "https://stream-guard.pcstyle.dev/" },
   content: { root: "../../docs" },
   github: { owner: "pc-style", repo: "stream-guard", dir: "docs" },
+  // Nobody would get the answers.
+  feedback: false,
   theme: {
     accent: "#3b5b8e",
     background: "#f7f8f9",

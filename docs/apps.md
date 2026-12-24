@@ -3,9 +3,9 @@ title: Your apps
 description: Which apps PII Guard can read, and what to do when a window stays grey.
 ---
 
-PII Guard asks each app for the text in its windows, the same way screen readers do. When an app doesn't answer, its whole window is covered. Viewers then see a grey block, never your text.
+PII Guard asks each app for the text in its windows, the same way screen readers do. When an app doesn't answer, PII Guard covers its window. Only what viewers saw there before can stay visible, where it still looks the same.
 
-To check the apps you have open, look at **Open apps** in PII Guard, or run:
+To check the apps you have open, look at **Open apps** in PII Guard. To check only those on your main display, you can also run:
 
 ```sh
 pii-guard doctor
@@ -18,7 +18,7 @@ pii-guard doctor
 | Chrome, Edge and similar browsers, Firefox, Safari | The page, with private text covered |
 | Apps built like a browser, such as Slack, Discord and Notion | Usually the same. On Linux they need [one option](#one-window-is-always-grey). |
 | VS Code, Cursor and other editors made from VS Code | A grey window. They hide the lines of your file from other programs. |
-| Web pages with the editor or terminal of VS Code in them | A grey window |
+| Web pages with the editor or terminal of VS Code in them | A grey window. **In Firefox on Linux, their text can show.** |
 | Zed, Sublime Text, Alacritty, WezTerm and most games | A grey window. They don't share any text. |
 | Photos, videos and drawings | The picture as it is. **Text inside of it isn't covered.** |
 
