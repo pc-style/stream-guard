@@ -3,6 +3,12 @@
   "name": "stream-guard",
   "account_id": "aa42f3106c86a8ecf22ce639f61343c7",
   "compatibility_date": "2026-12-01",
-  "assets": { "directory": "./dist", "not_found_handling": "404-page" },
+  "main": "worker.js",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "404-page",
+    "run_worker_first": ["/video/*"]
+  },
   "routes": [{ "pattern": "stream-guard.pcstyle.dev", "custom_domain": true }]
 }
