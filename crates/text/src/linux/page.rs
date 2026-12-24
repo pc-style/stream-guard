@@ -76,9 +76,9 @@ const TRIES: u32 = 4;
 /// can show the page as it was a moment ago.
 const SURE_AFTER: Duration = Duration::from_millis(200);
 
-/// How long the page has to go on confirming a text that wasn't where Chromium said, before what
-/// shows there counts as what it looks like. A wrong answer can make the page seem to confirm it
-/// behind something else, and then nothing gets painted there when it moves away.
+/// How long the page has to go on confirming a new text, or one that wasn't where Chromium said,
+/// before what shows there counts as what it looks like. A wrong answer can make the page seem to
+/// confirm it behind something else, and then nothing gets painted there when it moves away.
 const PROVEN_AFTER: Duration = Duration::from_secs(1);
 
 /// How long a text that turns up may have come from the side after another one did.
@@ -205,8 +205,9 @@ struct Known {
     is_apart: bool,
     /// Whether it is behind another part of the page, such as a bar at the top.
     is_behind: bool,
-    /// Whether it wasn't where Chromium said since what it looks like was last proven.
-    was_lost: bool,
+    /// Whether nothing has proven what it looks like since it was first seen, or since it wasn't
+    /// where Chromium said.
+    needs_proof: bool,
     used: Instant,
 }
 
@@ -224,7 +225,7 @@ impl Known {
             watched: now,
             is_apart: false,
             is_behind: false,
-            was_lost: false,
+            needs_proof: true,
             used: now,
         }
     }
@@ -253,23 +254,26 @@ impl Known {
 
     /// Takes note that it isn't where Chromium says. What it looked like since then proves nothing.
     fn lose(&mut self) {
-        self.was_lost = true;
+        self.needs_proof = true;
         self.looks.retain(|_, look| look.is_proven);
     }
 
-    /// Takes note of what a part of it looks like where the page has just confirmed it. After it was
-    /// lost, that only counts once it looks as before, or the page has gone on confirming it for a
-    /// while.
+    /// Takes note of what a part of it looks like where the page has just confirmed it. When it is
+    /// new or was lost, that only counts once it shows the same picture as before, or the page has
+    /// gone on confirming it for a while.
     fn learn(&mut self, part: Span, mut look: Look) {
         let before = self.looks.get(&part);
         let same = before.filter(|before| before.pictures == look.pictures);
-        look.since = same.map_or(look.confirmed, |before| before.since);
+        // Without a picture, or with one in which nothing shows, nothing looks as before.
+        let as_before = same.filter(|before| before.is_proven && look.is_clear());
+        let lasts = same.filter(|before| !self.needs_proof || !before.is_proven);
+        look.since = as_before
+            .or(lasts)
+            .map_or(look.confirmed, |before| before.since);
         look.is_sure = look.is_clear() && look.confirmed - look.since >= SURE_AFTER;
-        look.is_proven = !self.was_lost
-            || same.is_some_and(|before| {
-                before.is_proven || look.confirmed - before.since >= PROVEN_AFTER
-            });
-        self.was_lost &= !look.is_proven;
+        look.is_proven =
+            !self.needs_proof || as_before.is_some() || look.confirmed - look.since >= PROVEN_AFTER;
+        self.needs_proof &= !look.is_proven;
         self.looks.insert(part, look);
     }
 }
@@ -1040,6 +1044,9 @@ impl Pages {
         let point = (place_there.x + inside, place_there.y + place_there.h / 2.0);
         let point = (point.0 as i32, point.1 as i32);
         if !self.shows(bus, document, &piece.element, point).await {
+            if let Some(text) = self.texts.get_mut(&piece.element) {
+                text.lose();
+            }
             self.lost = true;
             return false;
         }
@@ -1650,15 +1657,17 @@ mod tests {
     /// A wrong answer can confirm a lost text behind a bar. Then the bar must not become its look,
     /// or the text could leave without anything being painted where it was thought to be.
     #[test]
-    fn what_shows_where_a_lost_text_is_confirmed_only_counts_once_that_lasts() {
+    fn what_shows_where_a_text_is_confirmed_only_counts_once_that_lasts() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let look = |shade: u8, ms| Look {
+        let look = |shade: Option<u8>, ms| Look {
             places: vec![Rect::new(10.0, 10.0, 4.0, 1.0)],
-            pictures: Some(vec![Picture {
-                width: 4,
-                pixels: vec![shade, 255, shade, 255],
-            }]),
+            pictures: shade.map(|shade| {
+                vec![Picture {
+                    width: 4,
+                    pixels: vec![shade, 255, shade, 255],
+                }]
+            }),
             is_untouched: true,
             confirmed: at(ms),
             since: at(ms),
@@ -1667,28 +1676,50 @@ mod tests {
             used: at(ms),
         };
         let is_proven = |text: &Known| text.looks.get(&(0, 4)).is_some_and(|look| look.is_proven);
-        let (text_shade, bar_shade) = (0, 40);
+        let (text_shade, bar_shade) = (Some(0), Some(40));
+
         let mut text = Known::new(None, start);
         text.learn((0, 4), look(text_shade, 0));
-        assert!(is_proven(&text));
-        text.confirm(None, at(100));
-        text.learn((0, 4), look(text_shade, 200));
-        assert!(is_proven(&text), "it looks as it did before it was lost");
-
-        text.confirm(None, at(300));
-        text.learn((0, 4), look(bar_shade, 400));
-        assert!(!is_proven(&text));
-        // The page answers right again, and wrong once more much later.
-        text.confirm(None, at(600));
-        text.learn((0, 4), look(bar_shade, 1500));
-        assert!(!is_proven(&text), "one wrong answer must not last");
-
-        text.learn((0, 4), look(bar_shade, 2400));
-        assert!(!is_proven(&text));
-        text.learn((0, 4), look(bar_shade, 2500));
+        assert!(!is_proven(&text), "the first answer can be wrong");
+        text.learn((0, 4), look(text_shade, 1000));
         assert!(
             is_proven(&text),
             "the page has gone on confirming it for a second"
         );
+        text.confirm(None, at(1100));
+        text.learn((0, 4), look(text_shade, 1200));
+        assert!(is_proven(&text), "it looks as it did before it was lost");
+
+        text.confirm(None, at(1300));
+        text.learn((0, 4), look(bar_shade, 1400));
+        assert!(!is_proven(&text));
+        // The page answers right again, and wrong once more much later.
+        text.confirm(None, at(1600));
+        text.learn((0, 4), look(bar_shade, 2500));
+        assert!(!is_proven(&text), "one wrong answer must not last");
+        text.learn((0, 4), look(bar_shade, 3400));
+        assert!(!is_proven(&text));
+        text.learn((0, 4), look(bar_shade, 3500));
+        assert!(is_proven(&text));
+
+        // While the place changes, or another window is in front, there is no picture.
+        let mut text = Known::new(None, start);
+        text.learn((0, 4), look(None, 0));
+        text.learn((0, 4), look(None, 1000));
+        assert!(is_proven(&text));
+        text.confirm(None, at(1100));
+        text.learn((0, 4), look(None, 1200));
+        assert!(
+            !is_proven(&text),
+            "without a picture, nothing looks as before"
+        );
+        text.learn((0, 4), look(bar_shade, 1300));
+        text.learn((0, 4), look(bar_shade, 2200));
+        assert!(
+            !is_proven(&text),
+            "the time since the loss counts, not since before"
+        );
+        text.learn((0, 4), look(bar_shade, 2300));
+        assert!(is_proven(&text));
     }
 }
