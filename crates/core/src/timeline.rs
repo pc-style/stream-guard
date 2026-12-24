@@ -33,9 +33,10 @@ const BORDER: f64 = 4.0;
 
 /// How long before and after its capture time a frame can show a window where the system had it.
 /// While Chrome dragged its window on a Mac, it was from 24 ms before to 2 ms after, also with a
-/// busy processor.
+/// busy processor. But macOS 27 can hold back a change on a still screen, and the frame with the
+/// next one then comes under its time. The capture accepts pixels that are up to 50 ms newer.
 const SHOWN_BEFORE: Duration = Duration::from_millis(40);
-const SHOWN_AFTER: Duration = Duration::from_millis(10);
+const SHOWN_AFTER: Duration = Duration::from_millis(52);
 
 /// Places of windows noted further apart than this say too little about where they were between.
 const NOTED_APART: Duration = Duration::from_millis(30);
@@ -2929,6 +2930,17 @@ mod tests {
                 .iter()
                 .any(|c| c.rect.holds(&Rect::new(300.0, 100.0, 100.0, 16.0)))
         );
+    }
+
+    /// The first frame after the screen stood still can have pixels that are 50 ms newer than its
+    /// time says.
+    #[test]
+    fn the_edge_of_a_dragged_window_is_covered_in_a_frame_that_is_newer_than_its_time() {
+        let zero = Instant::now();
+        let x = |t: u64| t.clamp(100, 500) as f64 - 100.0;
+        let timeline = dragged(zero, |t| Some(Rect::new(x(t), 0.0, 800.0, 600.0)));
+        let edge = Rect::new(x(350) + 800.0 - 18.0, 300.0, 18.0, 16.0);
+        assert!(hides(&rects(&timeline, zero + ms(300)), edge));
     }
 
     #[test]
