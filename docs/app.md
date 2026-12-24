@@ -11,7 +11,12 @@ The small picture at the top left is what **Record** saves. The [PII Guard sourc
 
 **Cover everything** turns the whole picture in the app and in its recording grey. It stays grey until you choose **Show again**. Use it before you open something you're not sure about.
 
-**It does nothing in OBS.** While you stream, switch to a scene without your screen first. When you're done, close what was private, then turn on **Studio Mode** in OBS and choose the scene with your screen. Go live with it only when its preview no longer shows anything private.
+**It does nothing in OBS.** While you stream, switch to a scene without your screen first. To go back:
+
+1. Close what was private, then open something harmless in the same place, such as an empty page.
+2. Turn on **Studio Mode** in OBS and choose the scene with your screen.
+3. Wait until its preview shows the harmless page, and nothing private anywhere. The preview is late too, so before that, what was private can still be on its way.
+4. Go live with that scene.
 
 ## Record
 
