@@ -2,7 +2,7 @@
 
 Notable changes are documented here.
 
-## Unreleased
+## 2.0.6
 
 - On a Mac, a row with a secret that you held under your mouse while the page scrolled could be taken for one behind a bar at the top. Then the secret showed. This was rare, and more likely on a busy computer.
 - On Linux, a row that a page had scrolled behind a bar at the top could show its secret for up to about three seconds when it came out again. This was rare too.
