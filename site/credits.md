@@ -12,7 +12,7 @@ The pictured desktop on this website, in its preview image and in its videos use
 
 - The app icons are from [Papirus](https://github.com/PapirusDevelopmentTeam/papirus-icon-theme) by the Papirus Development Team, unchanged, under the [GPL 3.0](https://github.com/PapirusDevelopmentTeam/papirus-icon-theme/blob/master/LICENSE). The logos belong to their owners, who have nothing to do with PII Guard.
 - The small symbols are from [Lucide](https://lucide.dev), under the [ISC licence](https://github.com/lucide-icons/lucide/blob/main/LICENSE). Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
-- The folder icons and the mouse pointer in the OBS and showcase films are from [Adwaita](https://gitlab.gnome.org/GNOME/adwaita-icon-theme) by the [GNOME Project](https://www.gnome.org), under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) or the [LGPL 3.0](https://www.gnu.org/licenses/lgpl-3.0.html).
+- The folder icons and the mouse pointer in the OBS film are from [Adwaita](https://gitlab.gnome.org/GNOME/adwaita-icon-theme) by the [GNOME Project](https://www.gnome.org), under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) or the [LGPL 3.0](https://www.gnu.org/licenses/lgpl-3.0.html).
 - The GitHub logo is from [Simple Icons](https://simpleicons.org), under CC0.
 
 ## Sound in the launch films
