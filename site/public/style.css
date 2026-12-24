@@ -22,6 +22,8 @@ button,input,textarea{font:inherit;color:inherit}
 .link:hover{text-decoration-color:currentColor}
 
 .name{display:inline-flex;align-items:center;gap:10px;font-weight:600;font-size:18px;letter-spacing:-.01em;margin-top:32px;height:28px}
+header.page{display:flex;align-items:center;justify-content:space-between}
+.docs{margin-top:32px;font-weight:600;font-size:15.5px}.docs:hover{text-decoration:underline;text-decoration-color:#b9c0ca;text-underline-offset:3px}
 .name svg{width:26px;height:26px;display:block}
 .top{display:flex;justify-content:space-between;align-items:flex-end;gap:32px;margin-top:36px}
 h1{margin:0;font-size:clamp(46px,4.6vw,60px);line-height:1.067;font-weight:600;letter-spacing:-.035em;text-wrap:balance;max-width:800px}
@@ -181,7 +183,7 @@ footer span{margin-right:auto}
 }
 @media (max-width:820px){
  .page{padding:0 20px}
- .name{margin-top:22px}
+ .name,.docs{margin-top:22px}
  .top{display:block;margin-top:28px}
  h1{font-size:40px;line-height:44px}
  .get{width:auto;margin-top:18px}
