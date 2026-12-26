@@ -73,7 +73,9 @@ execFileSync("npm", ["run", "build"], { cwd: "docs", stdio: "inherit" });
 cpSync("docs/dist", "dist/docs", { recursive: true, filter: file => !/_headers$|vercel\.json$|robots\.txt$/.test(file) });
 const scripts = new Set();
 for (const file of readdirSync("dist/docs", { recursive: true }).filter(file => file.endsWith(".html"))) {
-  for (const [, code] of read(`dist/docs/${file}`).matchAll(/<script(?![^>]*(?: src=| type="application\/))[^>]*>([^]*?)<\/script>/g)) {
+  const html = read(`dist/docs/${file}`).replace('</head>', '<script defer src="/theme.js"></script></head>');
+  writeFileSync(`dist/docs/${file}`, html);
+  for (const [, code] of html.matchAll(/<script(?![^>]*(?: src=| type="application\/))[^>]*>([^]*?)<\/script>/g)) {
     scripts.add(`'sha256-${createHash("sha256").update(code).digest("base64")}'`);
   }
 }

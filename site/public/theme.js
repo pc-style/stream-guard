@@ -7,18 +7,20 @@
   function apply() {
     const dark = choice ? choice === "dark" : system.matches;
     root.dataset.theme = dark ? "dark" : "light";
-    document.querySelector('meta[name="theme-color"]').content = dark ? "#101216" : "#f7f8f9";
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.content = dark ? "#101216" : "#f7f8f9";
   }
   function read() {
-    try { choice = localStorage.getItem(key); } catch {}
+    try { choice = localStorage.getItem(key); } catch { choice = root.dataset.theme; }
     apply();
   }
   read();
-  system.addEventListener("change", apply);
+  system.addEventListener("change", read);
   addEventListener("pageshow", read);
   addEventListener("storage", read);
   document.addEventListener("DOMContentLoaded", () => {
     const button = document.querySelector(".theme");
+    if (!button) return; // Blume handles the docs toggle.
     button.hidden = false;
     button.onclick = () => {
       choice = root.dataset.theme === "dark" ? "light" : "dark";

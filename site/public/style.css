@@ -222,6 +222,7 @@ footer span{margin-right:auto}
  .ed .tabs{font-size:20px}
  .badge{left:8px;top:4px;gap:7px;font-size:11px;line-height:17px}.badge b{font-size:10px;padding:0 5px}
  .desk .toast{right:580px;top:60px;width:560px;font-size:26px;line-height:34px}
+ .desk .toast:not(.in){transform:translateX(calc(100% + 20px))}
  .info{flex-wrap:wrap}.leak{margin:0;width:100%}.leak button{flex:1;padding:0 6px;height:40px}
  .say input{font-size:16px}
  section.page{padding-top:76px}
