@@ -410,11 +410,8 @@ impl Timeline {
     /// Linux can report the parts of a moving window at different times. A clipped line can also
     /// appear between two readings. Don't infer positions from neighbouring lines in either case.
     #[cfg(target_os = "linux")]
-    pub fn can_track_page(&self, captured: Instant, window: u64) -> bool {
-        let Some(before) = self.first_needed(captured) else {
-            return false;
-        };
-        let first = &self.readings[before];
+    fn can_track_page(&self, range: RangeInclusive<usize>, window: u64) -> bool {
+        let first = &self.readings[*range.start()];
         let frame = |r: &Entry| r.windows.iter().find(|w| w.id == window).map(|w| w.frame);
         let Some(bounds) = frame(first) else {
             return false;
@@ -431,12 +428,7 @@ impl Timeline {
             lines
         };
         let initial = lines(first);
-        let until = captured + PLACES_BEHIND + TEXT_BEHIND;
-        let mut near = self
-            .readings
-            .range(before..)
-            .take_while(|r| r.started <= until);
-        near.all(|r| {
+        self.readings.range(range).all(|r| {
             frame(r) == Some(bounds)
                 && !r
                     .vague
@@ -447,15 +439,37 @@ impl Timeline {
         })
     }
 
-    /// What each reading that says something about a frame knows about secrets.
-    pub fn sights(&self, captured: Instant) -> Vec<Sight> {
-        let before = self.first_needed(captured).unwrap_or(0);
-        let last = captured + PLACES_BEHIND + TEXT_BEHIND;
-        let near = self
+    /// Include the reading that settles the end of the exposure, even if it came late. Without it
+    /// a secret reported outside the window may already have scrolled into view.
+    pub fn sights(
+        &self,
+        captured: Instant,
+        exposure: Duration,
+        doubtful: &[Cover],
+    ) -> Option<Vec<Sight>> {
+        let before = self.first_needed(captured)?;
+        let settled = self
             .readings
-            .range(before..)
-            .take_while(|r| r.started <= last);
-        let sights = near.map(|r| {
+            .iter()
+            .position(|r| r.started >= captured + exposure + PLACES_BEHIND)?;
+        let last = self
+            .readings
+            .iter()
+            .rposition(|r| r.started <= captured + PLACES_BEHIND + TEXT_BEHIND)?;
+        let range = before..=last.max(settled);
+        #[cfg(target_os = "linux")]
+        {
+            let mut checked = HashSet::new();
+            for cover in doubtful {
+                if checked.insert(cover.window) && !self.can_track_page(range.clone(), cover.window)
+                {
+                    return None;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = doubtful;
+        let sights = self.readings.range(range).map(|r| {
             let secrets = r.covers.iter().filter(|c| !is_window(c)).cloned();
             let (mut away, covers): (Vec<Cover>, _) = secrets.partition(|c| c.anywhere);
             away.extend_from_slice(&r.out_of_view);
@@ -465,7 +479,7 @@ impl Timeline {
                 away,
             }
         });
-        sights.collect()
+        Some(sights.collect())
     }
 
     /// The places in which readings say that a secret may be, however little moved. Those after a frame

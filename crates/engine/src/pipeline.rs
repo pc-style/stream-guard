@@ -242,10 +242,6 @@ impl Pipeline {
             let resting = self.resting(frame.captured);
             let is_known = rough.is_empty() && doubtful.is_empty();
             let loose = self.loose(frame.captured, &mut doubtful);
-            let loose = loose.map(|places| Loose {
-                places,
-                readings: self.timeline.sights(frame.captured),
-            });
             let ahead = (!is_known).then(|| self.look_ahead(frame.captured));
             return Some(Next {
                 starts,
@@ -368,25 +364,18 @@ impl Pipeline {
     }
 
     /// Takes out the doubtful places of a frame that don't have to be covered. `None` when all do.
-    fn loose(&self, captured: Instant, doubtful: &mut Vec<Cover>) -> Option<Vec<Cover>> {
+    fn loose(&self, captured: Instant, doubtful: &mut Vec<Cover>) -> Option<Loose> {
         if self.config.on_secret != OnSecret::CoverOnlySecret {
             return None;
         }
-        #[cfg(target_os = "linux")]
-        {
-            let mut checked = std::collections::HashSet::new();
-            for cover in doubtful.iter() {
-                if checked.insert(cover.window)
-                    && !self.timeline.can_track_page(captured, cover.window)
-                {
-                    return None;
-                }
-            }
-        }
+        let readings = self.timeline.sights(captured, EXPOSURE, doubtful)?;
         let mut suspected = self.timeline.suspected(captured);
         suspected.extend(self.timeline.suspected(captured + EXPOSURE));
         let loose = doubtful.extract_if(.., |cover| !suspected.contains(cover));
-        Some(loose.collect())
+        Some(Loose {
+            places: loose.collect(),
+            readings,
+        })
     }
 
     /// The secrets of which all places in a frame are known, whenever during its exposure it was

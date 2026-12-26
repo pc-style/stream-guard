@@ -184,6 +184,13 @@ impl Filler {
         ahead: Option<Ahead>,
         windows: &[SeenWindow],
     ) -> Vec<Cover> {
+        if self
+            .seen
+            .as_ref()
+            .is_some_and(|seen| !seen.frame.is_like(frame))
+        {
+            self.forget();
+        }
         self.notes = Notes::default();
         let is_exact = loose.is_some();
         if !is_exact {

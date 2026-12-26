@@ -158,6 +158,11 @@ impl Pages {
         known: &HashMap<Name, Vec<Area>>,
         follower: &mut Follower,
     ) -> (HashMap<Name, Spots>, HashSet<u64>) {
+        if self.last.as_ref().is_some_and(|last| {
+            (last.width, last.height) != (moving.grey.width, moving.grey.height)
+        }) {
+            *self = Self::default();
+        }
         self.corners
             .retain(|name, _| !is_new(*name, moving.readings));
         let (wholes, smeared) = self.wholes(moving);
