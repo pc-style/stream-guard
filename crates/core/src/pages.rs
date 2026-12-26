@@ -35,7 +35,8 @@ pub(crate) struct Pages {
     corners: HashMap<Name, Corner>,
     /// How many pixels each secret took when nothing moved.
     sizes: HashMap<Name, Size>,
-    placed: HashMap<Name, Placed>,
+    /// Pixel brightness of lines placed in full in the previous frame.
+    placed: HashMap<Name, Vec<u8>>,
     still: Vec<Still>,
     /// When the last reading without a secret started, and the first one with it.
     arrived: HashMap<Name, (Instant, Instant)>,
@@ -52,15 +53,6 @@ type Size = (usize, usize);
 
 /// The place of a secret in each reading that has all of it once.
 type Wholes = HashMap<Name, Vec<Option<Rect>>>;
-
-/// A secret that was placed.
-#[derive(Default)]
-struct Placed {
-    /// How many of its rows at the top and at the bottom are behind something.
-    hidden: (usize, usize),
-    /// The brightness of its pixels in the last frame, when all of it was in there.
-    values: Vec<u8>,
-}
 
 /// What a frame shows where a reading has a secret, and since when.
 struct Still {
@@ -144,6 +136,7 @@ impl Pages {
         let single = places.iter().filter(|(_, places)| places.len() == 1);
         let size = |place: &Area| (place.x.1 - place.x.0, place.y.1 - place.y.0);
         self.sizes = single.map(|(name, all)| (*name, size(&all[0]))).collect();
+        self.placed.clear();
         self.still.clear();
         self.arrived.clear();
         self.astray.clear();
@@ -233,8 +226,19 @@ impl Pages {
             let spots = match place {
                 Some((corner, size)) => {
                     self.corners.insert(name, corner);
-                    let area = self.show(cover, corner, size, way, moving, follower);
-                    area.into_iter().collect()
+                    // Without window bounds we can't tell that a line has scrolled out of view.
+                    let window = moving.windows.iter().find(|w| w.id == cover.window);
+                    let Some(room) = window.and_then(|w| Area::under(&w.frame, moving.frame))
+                    else {
+                        lost.insert(name.0);
+                        continue;
+                    };
+                    let place =
+                        Area::at(rounded(corner), size, moving.frame).and_then(|a| a.and(&room));
+                    place
+                        .and_then(|area| self.show(cover, area, size, way, moving, follower))
+                        .into_iter()
+                        .collect()
                 }
                 None if way == Some((0, 0)) && is_new(name, moving.readings) => continue,
                 None => match spots {
@@ -383,22 +387,20 @@ impl Pages {
     fn show(
         &mut self,
         cover: &Cover,
-        corner: Corner,
+        place: Area,
         size: Size,
         way: Option<Way>,
         moving: &Moving,
         follower: &mut Follower,
     ) -> Option<(Cover, Area)> {
         let Moving { frame, grey, .. } = moving;
-        let window = moving.windows.iter().find(|w| w.id == cover.window)?;
-        let room = Area::under(&window.frame, frame)?;
-        let place = Area::at(rounded(corner), size, frame)?.and(&room)?;
         let is_whole = place.size() == size.0 * size.1;
         let placed = self.placed.entry(name(cover)).or_default();
         let values = match is_whole {
             true => grey.cut_out(&place),
             false => Vec::new(),
         };
+        let mut hidden = (0, 0);
         if way.is_some_and(|way| way != (0, 0))
             && let Some(before) = self.last.as_ref().or(moving.seen)
         {
@@ -412,17 +414,16 @@ impl Pages {
                         && is_same(self::corner(&read), self::corner(&place), FOLLOWED)
                 })
             });
-            placed.hidden = match is_read {
-                true => (0, 0),
-                false => still_rows(&place, grey, before),
-            };
+            if !is_read {
+                hidden = still_rows(&place, grey, before);
+            }
             // What goes along with the page is a part of it.
-            if is_whole && values == placed.values {
+            if is_whole && values == *placed {
                 follower.meet(cover, place, frame);
             }
         }
-        placed.values = values;
-        let (top, bottom) = placed.hidden;
+        *placed = values;
+        let (top, bottom) = hidden;
         let y = (place.y.0 + top, place.y.1.saturating_sub(bottom));
         let place = (y.0 < y.1).then_some(Area { y, ..place })?;
         let cover = Cover {
