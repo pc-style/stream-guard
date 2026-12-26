@@ -241,7 +241,7 @@ impl Pipeline {
             }
             let resting = self.resting(frame.captured);
             let is_known = rough.is_empty() && doubtful.is_empty();
-            let loose = self.loose(frame.captured, &rough, &mut doubtful);
+            let loose = self.loose(frame.captured, &mut doubtful);
             let ahead = (!is_known).then(|| self.look_ahead(frame.captured));
             return Some(Next {
                 starts,
@@ -364,17 +364,8 @@ impl Pipeline {
     }
 
     /// Takes out the doubtful places of a frame that don't have to be covered. `None` when all do.
-    fn loose(
-        &self,
-        captured: Instant,
-        rough: &[Cover],
-        doubtful: &mut Vec<Cover>,
-    ) -> Option<Loose> {
+    fn loose(&self, captured: Instant, doubtful: &mut Vec<Cover>) -> Option<Loose> {
         if self.config.on_secret != OnSecret::CoverOnlySecret {
-            return None;
-        }
-        // System window positions can show a drag before the text readings do.
-        if cfg!(target_os = "linux") && !rough.is_empty() {
             return None;
         }
         let readings = self.timeline.sights(captured, EXPOSURE, doubtful)?;
