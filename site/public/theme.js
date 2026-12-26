@@ -3,7 +3,7 @@
   const system = matchMedia("(prefers-color-scheme: dark)");
   const root = document.documentElement;
   const key = "blume-theme";
-  let choice;
+  let choice, unsaved = false;
   function apply() {
     const dark = choice ? choice === "dark" : system.matches;
     root.dataset.theme = dark ? "dark" : "light";
@@ -11,6 +11,7 @@
     if (meta) meta.content = dark ? "#101216" : "#f7f8f9";
   }
   function read() {
+    if (unsaved) return;
     try { choice = localStorage.getItem(key); } catch { choice = root.dataset.theme; }
     apply();
   }
@@ -25,7 +26,10 @@
     button.onclick = () => {
       choice = root.dataset.theme === "dark" ? "light" : "dark";
       apply();
-      try { localStorage.setItem(key, choice); } catch {}
+      try {
+        localStorage.setItem(key, choice);
+        unsaved = false;
+      } catch { unsaved = true; }
     };
   });
 })();

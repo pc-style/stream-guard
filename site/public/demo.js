@@ -116,10 +116,14 @@ $("#b-msg").onclick = () => {
 };
 
 $("#mine").addEventListener("pointermove", e => {
-  const r = $("#mine").getBoundingClientRect(), editor = $("#s-ed");
-  const x = editor.offsetLeft + (e.clientX - r.left) / r.width * editor.offsetWidth;
-  const y = editor.offsetTop + (e.clientY - r.top) / r.height * editor.offsetHeight;
-  later(() => { $("#s-ptr").style.cssText = `opacity:1;transform:translate(${x - 6}px,${y - 3}px)`; });
+  const r = $("#mine").getBoundingClientRect();
+  const fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
+  later(() => {
+    const editor = $("#s-ed");
+    const x = editor.offsetLeft + fx * editor.offsetWidth;
+    const y = editor.offsetTop + fy * editor.offsetHeight;
+    $("#s-ptr").style.cssText = `opacity:1;transform:translate(${x - 6}px,${y - 3}px)`;
+  });
 });
 
 // On a phone, viewers get a closer look at the note.
@@ -143,7 +147,11 @@ const LINES = {
   plain: [[["pan_ziemniak", "that part we can read"]]],
   more: [[["mild_salsa", "grey again"]], [["tabs4ever", "nice rectangle"]], [["lagspike_liz", "i pay for hd and this is what i get"]]],
 };
-const used = {}, queue = [], seen = new Set(["email:0", "card:0"]);
+const used = {}, queue = [], seen = new Set();
+const samples = new Set();
+loaded.then(() => {
+  for (const { a, b } of find?.(start) ?? []) samples.add(start.slice(a, b));
+});
 let talking = false, plain = false, inEnv = false;
 
 function line(name, text, you) {
@@ -180,9 +188,10 @@ function react(file, found, text) {
   }
   inEnv = false;
   const count = {};
+  const remainingSamples = new Set(samples);
   let fresh = false;
-  for (const { kind } of found) {
-    if (!kind) continue;
+  for (const { kind, a, b } of found) {
+    if (!kind || remainingSamples.delete(text.slice(a, b))) continue;
     const id = `${kind}:${count[kind] = (count[kind] ?? -1) + 1}`;
     if (!seen.has(id)) { seen.add(id); fresh = true; say(kind); tell(kind); }
   }
