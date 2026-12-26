@@ -9,8 +9,8 @@ use std::{
 };
 
 use pii_guard_core::{
-    Ahead, Config, Cover, CoverReason, CoverSet, DelayBuffer, Filler, Frame, OnSecret, Places,
-    ReadError, ReadRequest, Rect, SeenWindow, Timeline, Verdict, paint_all, paint_covers,
+    Ahead, Config, Cover, CoverReason, CoverSet, DelayBuffer, Filler, Frame, Loose, OnSecret,
+    Places, ReadError, ReadRequest, Rect, SeenWindow, Timeline, Verdict, paint_all, paint_covers,
 };
 
 use crate::{CaptureError, Display, Output, State, Why, reading::longest_pause};
@@ -192,7 +192,7 @@ impl Pipeline {
     /// Starts over with new settings. Frames that are still waiting are dropped, because all of
     /// them would have to be covered.
     pub(crate) fn set_config(&mut self, config: Config) {
-        if config.on_secret == OnSecret::CoverSecret {
+        if config.on_secret != OnSecret::CoverPicture {
             self.waiting_for_user = false;
         }
         self.buffer = new_buffer(&config);
@@ -235,18 +235,22 @@ impl Pipeline {
             let starts = mem::take(&mut self.filling);
             self.shown = Some(frame.captured);
             let (mut state, windows) = self.judge(frame.captured);
-            let mut doubtful = Vec::new();
+            let (mut rough, mut doubtful) = (Vec::new(), Vec::new());
             if let State::Protected { covers } = &mut state {
-                (*covers, doubtful) = self.sort(frame.captured, mem::take(covers));
+                (*covers, rough, doubtful) = self.sort(frame.captured, mem::take(covers));
             }
             let resting = self.resting(frame.captured);
-            let ahead = (!doubtful.is_empty()).then(|| self.look_ahead(frame.captured));
+            let is_known = rough.is_empty() && doubtful.is_empty();
+            let loose = self.loose(frame.captured, &mut doubtful);
+            let ahead = (!is_known).then(|| self.look_ahead(frame.captured));
             return Some(Next {
                 starts,
                 frame,
                 state,
                 windows,
+                rough,
                 doubtful,
+                loose,
                 resting,
                 ahead: ahead.flatten(),
             });
@@ -301,9 +305,9 @@ impl Pipeline {
         }
     }
 
-    /// The covers of a checked frame that are in the place of a secret, and those that are only
-    /// where one may have been.
-    fn sort(&self, captured: Instant, covers: Vec<Cover>) -> (Vec<Cover>, Vec<Cover>) {
+    /// The covers of a checked frame that are in the place of a secret, those that are around one in a
+    /// window that moved, and those that are only where one may have been.
+    fn sort(&self, captured: Instant, covers: Vec<Cover>) -> (Vec<Cover>, Vec<Cover>, Vec<Cover>) {
         let mut located = self.timeline.located(captured);
         let later = self.timeline.located(captured + EXPOSURE).into_iter();
         let new = later.filter(|cover| !located.contains(cover));
@@ -314,7 +318,17 @@ impl Pipeline {
         };
         let doubtful = covers.into_iter().filter(|cover| !is_located(cover));
         let doubtful = doubtful.collect();
-        (located, doubtful)
+        let first = self.timeline.carried(captured);
+        let last = self.timeline.carried(captured + EXPOSURE);
+        let is_rough = |cover: &Cover| {
+            let find =
+                |all: &[(u64, bool)]| all.iter().find(|(id, _)| *id == cover.window).copied();
+            find(&first)
+                .zip(find(&last))
+                .is_some_and(|((_, a), (_, b))| a || b)
+        };
+        let (rough, located) = located.into_iter().partition(is_rough);
+        (located, rough, doubtful)
     }
 
     /// Finds the later frame that shows the most, and its covers. Only frames count in which the
@@ -343,9 +357,25 @@ impl Pipeline {
                 held: self.buffer.peek(time)?,
                 covers,
                 resting: self.resting(time),
+                windows: self.timeline.windows(time),
             }),
             Verdict::Unchecked => None,
         }
+    }
+
+    /// Takes out the doubtful places of a frame that don't have to be covered. `None` when all do.
+    fn loose(&self, captured: Instant, doubtful: &mut Vec<Cover>) -> Option<Loose> {
+        if self.config.on_secret != OnSecret::CoverOnlySecret {
+            return None;
+        }
+        let readings = self.timeline.sights(captured, EXPOSURE, doubtful)?;
+        let mut suspected = self.timeline.suspected(captured);
+        suspected.extend(self.timeline.suspected(captured + EXPOSURE));
+        let loose = doubtful.extract_if(.., |cover| !suspected.contains(cover));
+        Some(Loose {
+            places: loose.collect(),
+            readings,
+        })
     }
 
     /// The secrets of which all places in a frame are known, whenever during its exposure it was
@@ -421,7 +451,9 @@ impl Pipeline {
             },
             state,
             windows: Vec::new(),
+            rough: Vec::new(),
             doubtful: Vec::new(),
+            loose: None,
             resting: Vec::new(),
             ahead: None,
         }
@@ -436,8 +468,12 @@ pub(crate) struct Next {
     frame: Frame,
     state: State,
     windows: Vec<SeenWindow>,
+    /// Around the secrets in windows that moved.
+    rough: Vec<Cover>,
     /// Places that have to be covered unless the filler finds out what is there.
     doubtful: Vec<Cover>,
+    /// Where secrets may have moved, when the settings leave that uncovered.
+    loose: Option<Loose>,
     resting: Vec<Cover>,
     /// A later frame, for the filler.
     ahead: Option<Ahead>,
@@ -451,7 +487,9 @@ impl Next {
             mut frame,
             mut state,
             windows,
+            rough,
             doubtful,
+            loose,
             resting,
             ahead,
         } = self;
@@ -462,8 +500,8 @@ impl Next {
             State::Protected { covers } => {
                 *covers = filler.fill(
                     &mut frame,
-                    mem::take(covers),
-                    doubtful,
+                    [mem::take(covers), rough, doubtful],
+                    loose,
                     &resting,
                     ahead,
                     &windows,

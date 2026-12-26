@@ -2,6 +2,12 @@
 
 Notable changes are documented here.
 
+## 2.0.7
+
+- Under **What to hide**, **Cover only the text** now tries to keep nearby content visible during motion. It can expose private text, so it’s off by default. The previous setting is now called **Cover the text**. Existing settings keep their behaviour.
+- On Linux, the new mode falls back to normal protection when a window moves or the list of visible secrets changes between readings.
+- While you drag a window, covers stay closer to the private text in it.
+
 ## 2.0.6
 
 - On a Mac, a row with a secret that you held under your mouse while the page scrolled could be taken for one behind a bar at the top. Then the secret showed. This was rare, and more likely on a busy computer.

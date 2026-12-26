@@ -40,6 +40,23 @@ These can still show in the picture that viewers get:
 - On Windows, previews of files in File Explorer, and what an overlay shows that lies over most of the screen and lets clicks through.
 - In Firefox on Linux, text in a code editor or terminal that is part of a web page.
 
+## When only the text is covered
+
+[Cover only the text](app.md#choose-what-to-hide) tries to keep nearby content visible. Leave it off if hiding private text matters more. When PII Guard loses track of a line, the window can stand still for up to three seconds.
+
+We tested scrolling, typing and dragging at one- and two-second delays. A flag means the test found a possible match for at least one character, even for one frame. These are separate runs during development, not estimates of the odds on your stream.
+
+| | Cover the text | Cover only the text |
+| --- | --- | --- |
+| Mac: runs flagged | 3 of 204 | 5 of 204 |
+| Linux: runs flagged | 1 of 170 | 1 of 68 |
+| Mac: part of the screen covered in a smooth scroll | 10% | 4% |
+| Linux: part of the screen covered in a smooth scroll | 9% | 9% |
+
+An earlier Linux build flagged 17 of 204 runs with the option on. It exposed parts of a card number during a window drag. Linux now keeps wider covers when window bounds or visible lines change between readings. The one flag in the retest was an ordinary line of text during a fast scroll. We saw no readable private text in that frame. That doesn’t rule out other leaks.
+
+This choice hasn't been tested on Windows. Text that a web page draws as a small picture isn't in these numbers. On a Mac, it showed every time with either choice.
+
 It doesn't change what you say or what your camera sees.
 
 The Windows version has only been through automated tests so far, not through real streams. Check every app you want to show before you rely on it.

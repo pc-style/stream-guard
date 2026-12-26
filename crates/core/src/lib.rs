@@ -8,6 +8,7 @@ mod fill;
 mod follow;
 mod frame;
 mod geometry;
+mod pages;
 mod paint;
 mod reading;
 mod scan;
@@ -17,9 +18,10 @@ pub use buffer::{DelayBuffer, HeldFrame};
 pub use config::{Config, DuplicatePhrase, OnSecret};
 pub use cover::{Cover, CoverReason, CoverSet, SeenWindow};
 pub use detect::{Detector, Found, Kind};
-pub use fill::{Ahead, Filler};
+pub use fill::{Ahead, Filler, Loose};
 pub use frame::Frame;
 pub use geometry::Rect;
+pub use pages::Sight;
 pub use paint::{paint_all, paint_covers};
 pub use reading::{
     Content, Moved, Places, ReadError, ReadRequest, Reading, Run, RunId, TextReader, Unreadable,

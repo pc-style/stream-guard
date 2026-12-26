@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Cover, CoverReason, CoverSet, Moved, Places, Rect, SeenWindow};
+use crate::{Cover, CoverReason, CoverSet, Moved, Places, Rect, SeenWindow, pages::Sight};
 
 /// How far a secret may have scrolled when nothing says how far. Larger than any desktop.
 const ANY_DISTANCE: f64 = 100_000.0;
@@ -88,6 +88,8 @@ type Noted = (Instant, Instant, Arc<[(u64, Rect)]>);
 struct Carried {
     covers: Vec<Cover>,
     vague: Vec<Cover>,
+    /// Whether the window was in more than one place around the frame.
+    is_rough: bool,
 }
 
 /// The covers of a window in one reading, relative to the window.
@@ -388,6 +390,118 @@ impl Timeline {
         without_repeats(located)
     }
 
+    /// The windows in which nothing moved around a frame, apart from the window itself, and whether that
+    /// did. Then what [`Self::located`] has for it holds everywhere that a secret may have been.
+    pub fn carried(&self, captured: Instant) -> Vec<(u64, bool)> {
+        let first_from = |time| self.readings.iter().position(|r| r.started >= time);
+        let Some(before) = self.first_needed(captured) else {
+            return Vec::new();
+        };
+        let settled = first_from(captured + PLACES_BEHIND).unwrap_or(self.readings.len() - 1);
+        let around = before..=settled;
+        let windows = self.readings[before].windows.iter().map(|w| w.id);
+        let carried = windows.filter_map(|id| {
+            let carried = self.carry(id, around.clone(), captured)?;
+            Some((id, carried.is_rough))
+        });
+        carried.collect()
+    }
+
+    /// Linux can report the parts of a moving window at different times. A clipped line can also
+    /// appear between two readings. Don't infer positions from neighbouring lines in either case.
+    #[cfg(target_os = "linux")]
+    fn can_track_page(&self, range: RangeInclusive<usize>, window: u64) -> bool {
+        let first = &self.readings[*range.start()];
+        let frame = |r: &Entry| r.windows.iter().find(|w| w.id == window).map(|w| w.frame);
+        let Some(bounds) = frame(first) else {
+            return false;
+        };
+        let own = |c: &&Cover| c.window == window;
+        let lines = |r: &Entry| {
+            let mut lines: Vec<_> = r
+                .covers
+                .iter()
+                .filter(own)
+                .map(|c| (c.key, c.rect.w.to_bits(), c.rect.h.to_bits()))
+                .collect();
+            lines.sort_unstable();
+            lines
+        };
+        let initial = lines(first);
+        self.readings.range(range).all(|r| {
+            frame(r) == Some(bounds)
+                && !r
+                    .vague
+                    .iter()
+                    .filter(own)
+                    .any(|c| is_alike(&c.rect, &bounds, 0.5))
+                && lines(r) == initial
+        })
+    }
+
+    /// Include the reading that settles the end of the exposure, even if it came late. Without it
+    /// a secret reported outside the window may already have scrolled into view.
+    pub fn sights(
+        &self,
+        captured: Instant,
+        exposure: Duration,
+        doubtful: &[Cover],
+    ) -> Option<Vec<Sight>> {
+        let before = self.first_needed(captured)?;
+        let settled = self
+            .readings
+            .iter()
+            .position(|r| r.started >= captured + exposure + PLACES_BEHIND)?;
+        let last = self
+            .readings
+            .iter()
+            .rposition(|r| r.started <= captured + PLACES_BEHIND + TEXT_BEHIND)?;
+        let range = before..=last.max(settled);
+        #[cfg(target_os = "linux")]
+        {
+            let mut checked = HashSet::new();
+            for cover in doubtful {
+                if checked.insert(cover.window) && !self.can_track_page(range.clone(), cover.window)
+                {
+                    return None;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = doubtful;
+        let sights = self.readings.range(range).map(|r| {
+            let secrets = r.covers.iter().filter(|c| !is_window(c)).cloned();
+            let (mut away, covers): (Vec<Cover>, _) = secrets.partition(|c| c.anywhere);
+            away.extend_from_slice(&r.out_of_view);
+            Sight {
+                started: r.started,
+                covers,
+                away,
+            }
+        });
+        Some(sights.collect())
+    }
+
+    /// The places in which readings say that a secret may be, however little moved. Those after a frame
+    /// first found it there, so its beginning may have been there in the frame already, or they can't
+    /// tell where it is behind something.
+    pub fn suspected(&self, captured: Instant) -> Vec<Cover> {
+        let Some(before) = self.first_needed(captured) else {
+            return Vec::new();
+        };
+        let later = self.readings.range(before + 1..);
+        let new = later.flat_map(|r| r.arrivals.iter().chain(&r.retyped));
+        // All of a window is vague while it moves.
+        let is_whole = |r: &Entry, vague: &Cover| {
+            let same =
+                |w: &SeenWindow| w.id == vague.window && is_alike(&vague.rect, &w.frame, 0.5);
+            r.windows.iter().any(same)
+        };
+        let vague = self.readings.range(before..);
+        let vague = vague.flat_map(|r| r.vague.iter().filter(|vague| !is_whole(r, vague)));
+        new.chain(vague).cloned().collect()
+    }
+
     /// Whether the reading at `index` has the secret of `cover` anywhere in its window, also out of
     /// view, or couldn't read that window.
     ///
@@ -618,6 +732,7 @@ impl Timeline {
         Some(Carried {
             covers: carried(&anchor.covers),
             vague: carried(&vague),
+            is_rough: frames.len() > 1,
         })
     }
 
