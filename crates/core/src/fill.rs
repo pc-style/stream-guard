@@ -2,6 +2,7 @@
 
 use std::{
     cell::OnceCell,
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     mem, ptr,
     rc::Rc,
@@ -11,6 +12,7 @@ use std::{
 use crate::{
     Cover, Frame, HeldFrame, Rect, SeenWindow,
     follow::{Follower, Name, name},
+    pages::{Moving, Pages, Sight, Spots, is_new, shows},
     paint::{covered_by_paint, is_whole, pixels_under},
 };
 
@@ -53,6 +55,12 @@ const LONGEST: Duration = Duration::from_secs(3);
 /// at than slightly larger ones.
 const HOLD: Duration = Duration::from_millis(300);
 
+/// A secret can be so many pixels to the side of where readings have it.
+const SIDEWAYS: usize = 100;
+
+/// And so many above or below that when all readings have it at the same height.
+const OFF_ROW: usize = 4;
+
 const HAS_LAST: &str = "only a window with a last picture keeps that";
 
 /// How far something moved from one picture to another, to the right and down.
@@ -79,6 +87,7 @@ pub struct Filler {
     /// A later frame, as they are going to see it.
     ahead: Option<Safe>,
     follower: Follower,
+    pages: Pages,
     /// What the latest frame says about the next one.
     notes: Notes,
     /// Since when each window would have been covered too much.
@@ -102,6 +111,16 @@ pub struct Ahead {
     pub held: HeldFrame,
     pub covers: Vec<Cover>,
     pub resting: Vec<Cover>,
+    /// Those in that frame.
+    pub windows: Vec<SeenWindow>,
+}
+
+/// Where secrets may have moved, when that isn't covered as long as something else says where they are.
+#[derive(Default)]
+pub struct Loose {
+    pub places: Vec<Cover>,
+    /// The readings around the frame.
+    pub readings: Vec<Sight>,
 }
 
 /// What was found out about a frame before viewers get to see it.
@@ -122,6 +141,7 @@ struct Notes {
     /// The windows in it, and those of which it shows most.
     windows: Vec<u64>,
     good: Vec<u64>,
+    corners: Corners,
 }
 
 /// A picture that viewers may see, apart from what its covers hide.
@@ -133,52 +153,189 @@ struct Safe {
     /// The parts under covers where there is no such thing.
     hidden: Vec<Area>,
     places: HashMap<Name, Vec<Area>>,
+    /// The top left corner of each window in it.
+    corners: Corners,
     grey: OnceCell<Grey>,
 }
+
+/// Where windows begin, in pixels from the top left of a picture.
+type Corners = HashMap<u64, Way>;
 
 impl Filler {
     /// Fills `doubtful` places of a frame, and returns everything that has to be covered in it, as
     /// `covers` do anyway. `ahead` is a later frame and all that is covered in it. `windows` are
     /// those in the frame, front to back.
     ///
+    /// `rough` covers are in windows that moved, and hold everywhere that their secrets may be. When the
+    /// frame shows how far the window went, only the exact places are covered.
+    ///
+    /// `loose` places are doubtful ones that aren't covered in windows in which every secret has an exact
+    /// place, and then only those places are. In other windows, viewers get to see the last picture for a
+    /// moment.
+    ///
     /// `resting` are the secrets of which the place in it is known for sure. When the frame shows where
     /// another one is, that is covered as well.
     pub fn fill(
         &mut self,
         frame: &mut Frame,
-        mut covers: Vec<Cover>,
-        doubtful: Vec<Cover>,
+        [mut covers, rough, mut doubtful]: [Vec<Cover>; 3],
+        loose: Option<Loose>,
         resting: &[Cover],
         ahead: Option<Ahead>,
         windows: &[SeenWindow],
     ) -> Vec<Cover> {
         self.notes = Notes::default();
-        let Some((sure, places)) = areas(&covers, frame).zip(areas(&doubtful, frame)) else {
+        let is_exact = loose.is_some();
+        if !is_exact {
+            // A fallback frame breaks the sequence used to track scroll offsets.
+            self.pages = Pages::default();
+        }
+        let Loose {
+            places: mut loose,
+            readings,
+        } = loose.unwrap_or_default();
+        let is_known = |covers: &[Cover]| areas(covers, frame).is_some();
+        if ![&covers, &rough, &doubtful, &loose]
+            .into_iter()
+            .all(|covers| is_known(covers))
+        {
             self.kept.clear();
+            covers.extend(rough);
             covers.extend(doubtful);
+            covers.extend(loose);
             return covers;
-        };
-        let all = covers.iter().zip(sure).chain(doubtful.iter().zip(places));
-        let all: Vec<(&Cover, Area)> = all.collect();
-        self.notes.places = self.follower.learn(frame, resting, frame.captured);
+        }
+        let mut resting = resting.to_vec();
+        if is_exact {
+            // What shows there could be what it is behind.
+            resting.retain(|cover| shows(cover, &doubtful));
+        }
+        // Nothing else covers a secret that is found in the wrong place. The same text was below 0.2.
+        let limit = if is_exact { ALIKE / 2.0 } else { ALIKE };
+        let mut grey = None;
+        if !loose.is_empty() {
+            let grey = grey.insert(Grey::new(frame));
+            // Readings can miss that a text moved. Then something else shows where they have it.
+            resting.retain(|cover| {
+                let Some(area) = Area::under(&cover.rect, frame) else {
+                    return false;
+                };
+                let name = name(cover);
+                self.follower.confirm(name, &[area], frame, grey, limit) != Some(false)
+            });
+        }
+        self.notes.places = self.follower.learn(frame, &resting, frame.captured);
         self.look_ahead(ahead, frame.captured);
         self.notes.windows = windows.iter().map(|window| window.id).collect();
-        if doubtful.is_empty() {
+        self.notes.corners = corners(windows, frame);
+        if doubtful.is_empty() && rough.is_empty() && loose.is_empty() {
+            self.pages.rest(&self.notes.places);
             self.notes.is_still = true;
             self.notes.good.clone_from(&self.notes.windows);
             self.kept.clear();
             return covers;
         }
-        let grey = Grey::new(frame);
-        for (name, places) in self.follow(frame, &grey, &all, windows) {
-            let (new, places): (Vec<Cover>, Vec<Area>) = places.into_iter().unzip();
-            covers.extend(new);
-            self.notes.places.insert(name, places);
+        let grey = grey.unwrap_or_else(|| Grey::new(frame));
+        let dragged: HashSet<Name> = rough.iter().map(name).collect();
+        let unsure = if is_exact { &mut loose } else { &mut doubtful };
+        self.place(
+            frame,
+            &grey,
+            &mut covers,
+            rough,
+            unsure,
+            is_exact.then_some(limit),
+        );
+        let all: Vec<&Cover> = covers.iter().chain(&doubtful).chain(&loose).collect();
+        let areas_of_all = all.iter().map(|cover| Area::under(&cover.rect, frame));
+        let areas_of_all: Option<Vec<Area>> = areas_of_all.collect();
+        let areas_of_all = areas_of_all.expect("all of them are in the frame");
+        let all: Vec<(&Cover, Area)> = all.into_iter().zip(areas_of_all).collect();
+        if let Some(first) = readings.first() {
+            // What is behind something can look like that.
+            self.follower.forget_all(|cover, seen| {
+                let is_old = seen < first.started && is_new(name(cover), &readings);
+                is_old || !shows(cover, &doubtful)
+            });
         }
+        let mut found = self.follow(frame, &grey, &all, windows, limit);
+        if is_exact {
+            // Pages can move far up or down between two readings, but nothing goes far to the side of all
+            // of them.
+            let is_near = |name: &Name, area: &Area| {
+                let covers = readings.iter().flat_map(|r| &r.covers);
+                let own = covers.filter(|c| self::name(c) == *name);
+                let own: Vec<Area> = own.filter_map(|c| Area::under(&c.rect, frame)).collect();
+                let Some(all) = own.iter().copied().reduce(Area::hull) else {
+                    return true;
+                };
+                // While its window moves, a reading has everywhere that it was.
+                let width = area.x.1 - area.x.0;
+                let along = own
+                    .iter()
+                    .map(|then| then.x.0.max(then.x.1.saturating_sub(width)));
+                let last = along.max().unwrap_or(all.x.0);
+                // When all of them have it at one height, the page didn't go up or down either.
+                let is_level = own.len() > 1 && own.iter().all(|then| then.y.0 == all.y.0);
+                (all.x.0.saturating_sub(SIDEWAYS)..=last + SIDEWAYS).contains(&area.x.0)
+                    && !(is_level && all.y.0.abs_diff(area.y.0) > OFF_ROW)
+            };
+            let is_wrong =
+                |name: &Name, spots: &mut Spots| !spots.iter().all(|(_, area)| is_near(name, area));
+            for (name, _) in found.extract_if(is_wrong) {
+                self.follower.forget(name);
+            }
+        }
+        for (name, spots) in &found {
+            let places = spots.iter().map(|(_, area)| *area).collect();
+            self.notes.places.insert(*name, places);
+        }
+        let mut lost = HashSet::new();
+        if is_exact {
+            let moving = Moving {
+                frame,
+                grey: &grey,
+                seen: self.seen.as_deref().map(Safe::grey),
+                windows,
+                readings: &readings,
+                vague: &doubtful,
+                all: &all,
+            };
+            // Readings are too late to say where something is in a window that moves. What is around it
+            // stays covered then.
+            for name in dragged {
+                self.notes.places.entry(name).or_default();
+            }
+            let known = &self.notes.places;
+            let (placed, unplaced) = self.pages.place(&moving, known, &mut self.follower);
+            lost = unplaced;
+            // Nobody ever knew the places of these.
+            let is_missing = |cover: &&Cover| cover.anywhere && !known.contains_key(&name(cover));
+            lost.extend(loose.iter().filter(is_missing).map(|cover| cover.window));
+            for (name, spots) in &placed {
+                let places: Vec<Area> = spots.iter().map(|(_, area)| *area).collect();
+                if !places.is_empty() {
+                    self.notes.places.insert(*name, places);
+                }
+            }
+            found.extend(placed);
+            let moved: HashSet<u64> = loose.iter().map(|cover| cover.window).collect();
+            // In the others, `covers` have every place already.
+            lost.retain(|window| moved.contains(window));
+            covers.retain(|cover| {
+                let is_replaced = moved.contains(&cover.window) && !lost.contains(&cover.window);
+                !(is_replaced && found.contains_key(&name(cover)))
+            });
+            found.retain(|name, _| moved.contains(&name.0));
+            loose.retain(|cover| lost.contains(&cover.window));
+            doubtful.append(&mut loose);
+        }
+        self.notes.places.retain(|_, places| !places.is_empty());
+        covers.extend(found.into_values().flatten().map(|(cover, _)| cover));
         let known = areas(&covers, frame).zip(areas(&doubtful, frame));
         let (sure, places) = known.expect("all of them are in the frame");
         let ([left, needed], keeps) =
-            self.fill_places(frame, grey, (&places, &sure), &doubtful, windows);
+            self.fill_places(frame, grey, (&places, &sure), &doubtful, windows, &lost);
         let with = |left: Vec<(usize, Area)>| {
             let left = left.into_iter().map(|(i, area)| Cover {
                 rect: area.covered(frame),
@@ -200,9 +357,24 @@ impl Filler {
                 .get(&window)
                 .filter(|good| good.frame.is_like(frame));
             let last = good.cloned().unwrap_or(seen);
-            self.show_again(frame, &last, &area);
-            covers = covers_again(frame, &last, &area, covers);
-            needed = covers_again(frame, &last, &area, needed);
+            let way = last.way_of(window, &self.notes.corners).unwrap_or_default();
+            // What came into the frame meanwhile isn't in that picture.
+            let then = area.shifted((-way.0, -way.1), frame);
+            let shown = then.and_then(|then| then.shifted(way, frame));
+            let example = doubtful.iter().find(|cover| cover.window == window);
+            let example = example.expect("only doubtful windows keep their picture");
+            for part in without(vec![area], shown.as_slice()) {
+                let cover = Cover {
+                    rect: part.covered(frame),
+                    ..example.clone()
+                };
+                covers.push(cover.clone());
+                needed.push(cover);
+            }
+            let Some(area) = shown else { continue };
+            self.show_again(frame, &last, &area, way);
+            covers = covers_again(frame, &last, &area, way, covers);
+            needed = covers_again(frame, &last, &area, way, needed);
         }
         self.notes.needed = Some(needed);
         // What they cover is shown elsewhere or filled, and may be seen later.
@@ -213,6 +385,87 @@ impl Filler {
         covers
     }
 
+    /// Finds out how far windows went that moved, by what they look like. `rough` covers are for
+    /// everywhere their secrets may be. Those become doubtful, and `covers` get the exact places. With a
+    /// `limit`, the secrets have to look as they did before.
+    fn place(
+        &mut self,
+        frame: &Frame,
+        grey: &Grey,
+        covers: &mut Vec<Cover>,
+        rough: Vec<Cover>,
+        doubtful: &mut Vec<Cover>,
+        limit: Option<f32>,
+    ) {
+        let mut windows: HashMap<u64, Vec<Cover>> = HashMap::new();
+        for cover in rough {
+            windows.entry(cover.window).or_default().push(cover);
+        }
+        for (window, rough) in windows {
+            let mut own = rough.clone();
+            own.extend(doubtful.iter().filter(|c| c.window == window).cloned());
+            let known = areas(&own, frame).zip(areas(covers, frame));
+            let (places, sure) = known.expect("all of them are in the frame");
+            let open = open(&places, &sure, frame, grey);
+            let open: Vec<&Open> = open.iter().collect();
+            // After a frame that shows an earlier picture again, only that one still says something.
+            let good = self.good.get(&window);
+            let sources =
+                [self.whole.as_ref(), self.seen.as_ref(), good].map(|s| s.map(Rc::as_ref));
+            let sources = sources.into_iter().chain([self.ahead.as_ref()]).flatten();
+            let moved = sources
+                .filter(|safe| safe.frame.is_like(frame))
+                .find_map(|safe| {
+                    let mut secrets: Vec<(&Cover, &Vec<Area>)> = Vec::new();
+                    for cover in &rough {
+                        if !secrets.iter().any(|(other, _)| name(other) == name(cover)) {
+                            secrets.push((cover, safe.places.get(&name(cover))?));
+                        }
+                    }
+                    let about = safe.way_of(window, &self.notes.corners)?;
+                    let way = moved_near(grey, safe.grey(), &open, about)?;
+                    let now = secrets.into_iter().map(|(cover, then)| {
+                        let now = then.iter().filter_map(|area| area.shifted(way, frame));
+                        let now: Vec<Area> = now.collect();
+                        // The system knows about where the window was, so it can't be anywhere else.
+                        let own = rough.iter().zip(&places);
+                        let own = own.filter(|(other, _)| name(other) == name(cover));
+                        let own: Vec<&Area> = own.map(|(_, place)| place).collect();
+                        let is_inside = now
+                            .iter()
+                            .all(|area| own.iter().any(|place| place.holds(area)));
+                        is_inside.then_some((cover, then, now))
+                    });
+                    now.collect::<Option<Vec<_>>>()
+                });
+            let is_there = |(cover, _, now): &(&Cover, &Vec<Area>, Vec<Area>)| {
+                let own = limit.and_then(|limit| {
+                    let name = name(cover);
+                    self.follower.confirm(name, now, frame, grey, limit)
+                });
+                own != Some(false)
+            };
+            let moved = moved.filter(|secrets| secrets.iter().all(is_there));
+            let Some(secrets) = moved else {
+                covers.extend(rough);
+                continue;
+            };
+            for (cover, then, now) in secrets {
+                covers.extend(now.iter().map(|area| Cover {
+                    rect: area.covered(frame),
+                    ..cover.clone()
+                }));
+                // At the edge of the frame, only a part of it shows. That says too little about later
+                // frames, but nothing else has to look for it in this one.
+                let is_whole = now.len() == then.len()
+                    && now.iter().zip(then).all(|(a, b)| a.size() == b.size());
+                let known = if is_whole { now } else { Vec::new() };
+                self.notes.places.insert(name(cover), known);
+            }
+            doubtful.extend(rough);
+        }
+    }
+
     /// Where the secrets are that readings found in more than one place or lost, if the frame says so.
     fn follow(
         &mut self,
@@ -220,7 +473,8 @@ impl Filler {
         grey: &Grey,
         all: &[(&Cover, Area)],
         windows: &[SeenWindow],
-    ) -> HashMap<Name, Vec<(Cover, Area)>> {
+        limit: f32,
+    ) -> HashMap<Name, Spots> {
         /// Looking for more secrets than this takes too long.
         const MOST: usize = 8;
         let mut names: HashMap<Name, Vec<Area>> = HashMap::new();
@@ -235,11 +489,10 @@ impl Filler {
             }
         }
         names.retain(|name, _| !self.notes.places.contains_key(name) && self.follower.knows(*name));
-        if names.is_empty() || names.len() > MOST {
-            return HashMap::new();
-        }
-        let found = names.into_iter().filter_map(|(name, areas)| {
-            let places = self.follower.find(name, frame, grey, &areas)?;
+        let mut names: Vec<(Name, Vec<Area>)> = names.into_iter().collect();
+        names.sort_by_key(|(name, _)| Reverse(self.follower.last_seen(*name)));
+        let found = names.into_iter().take(MOST).filter_map(|(name, areas)| {
+            let places = self.follower.find(name, frame, grey, &areas, limit)?;
             Some((name, places))
         });
         found.collect()
@@ -255,6 +508,7 @@ impl Filler {
         (places, sure): (&[Area], &[Area]),
         doubtful: &[Cover],
         windows: &[SeenWindow],
+        lost: &HashSet<u64>,
     ) -> ([Parts; 2], Vec<(u64, Area)>) {
         let mut open = open(places, sure, frame, &grey);
         let (seen, whole) = (self.seen.as_deref(), self.whole.as_deref());
@@ -264,16 +518,16 @@ impl Filler {
             seen,
             whole.filter(|whole| !is_seen(whole)),
         ];
-        let mut tried: Vec<(&Safe, Vec<Way>, f32)> = Vec::new();
+        let mut tried: Vec<(&Safe, Ways, f32)> = Vec::new();
         for safe in sources.into_iter().flatten() {
             if !safe.frame.is_like(frame) || open.iter().all(|open| open.parts.is_empty()) {
                 continue;
             }
             let before = safe.grey();
-            let ways = safe.ways(&grey, &open, &self.notes.places);
+            let ways = safe.ways(&grey, &open, &self.notes, doubtful);
             let found = open
                 .iter()
-                .map(|open| open.best(&grey, before, &ways, ALIKE));
+                .map(|open| open.best(&grey, before, ways.of(open, doubtful), ALIKE));
             let found: Vec<Option<(f32, Way)>> = found.collect();
             let limit = limit(&open, &found);
             let mut count: HashMap<Way, usize> = HashMap::new();
@@ -298,6 +552,7 @@ impl Filler {
         let mut kept = HashMap::new();
         let mut keep = |frame: &Frame, left: &[(usize, Area)], most: f64| {
             let most = |window: u64| match self.kept.contains_key(&window) {
+                _ if lost.contains(&window) => -1.0,
                 true => FEW_COVERED,
                 false => most,
             };
@@ -335,6 +590,7 @@ impl Filler {
             for open in &mut open {
                 let faint = FAINT / (open.contrast + 1.0);
                 let found = tried.iter().filter_map(|(safe, ways, limit)| {
+                    let ways = ways.of(open, doubtful);
                     let (off, way) = open.best(&grey, safe.grey(), ways, limit.max(faint))?;
                     let has_tint = open.has_tint(frame, &safe.frame, way);
                     has_tint.then_some((off, *safe, way))
@@ -407,13 +663,15 @@ impl Filler {
         ([left, needed], keeps)
     }
 
-    /// Shows a part of an earlier picture again.
-    fn show_again(&mut self, frame: &mut Frame, last: &Safe, area: &Area) {
+    /// Shows a part of an earlier picture again, after its window went by `way`.
+    fn show_again(&mut self, frame: &mut Frame, last: &Safe, area: &Area, way: Way) {
         // What viewers see doesn't match this frame anymore.
         self.notes.grey = None;
         self.notes.way = (0, 0);
         self.notes.places.clear();
-        copy(frame, &last.frame, area, (0, 0));
+        if let Some(then) = area.shifted((-way.0, -way.1), frame) {
+            copy(frame, &last.frame, &then, way);
+        }
     }
 
     /// Takes note of a picture that viewers get to see. `covers` are painted in it already.
@@ -460,6 +718,7 @@ impl Filler {
             covers: notes.needed.unwrap_or_else(|| covers.to_vec()),
             hidden,
             places: notes.places,
+            corners: notes.corners,
             grey: grey.map_or_else(OnceCell::new, OnceCell::from),
         });
         if notes.is_still || self.whole.is_none() {
@@ -483,6 +742,7 @@ impl Filler {
             held,
             covers,
             resting,
+            windows,
         }) = ahead
         else {
             return;
@@ -496,6 +756,7 @@ impl Filler {
             let hidden = areas(&covers, &frame)?;
             Some(Safe {
                 places: self.follower.learn(&frame, &resting, now),
+                corners: corners(&windows, &frame),
                 hidden,
                 covers,
                 frame,
@@ -506,8 +767,14 @@ impl Filler {
 }
 
 /// All covers after a part of an earlier picture is shown again: in the area those of that picture,
-/// and `covers` around it.
-fn covers_again(frame: &Frame, last: &Safe, area: &Area, covers: Vec<Cover>) -> Vec<Cover> {
+/// which went by `way`, and `covers` around it.
+fn covers_again(
+    frame: &Frame,
+    last: &Safe,
+    area: &Area,
+    way: Way,
+    covers: Vec<Cover>,
+) -> Vec<Cover> {
     let known = areas(&last.covers, frame).zip(areas(&covers, frame));
     let (then, now) = known.expect("all of them are in the frame");
     let part = |cover: &Cover, area: Area| Cover {
@@ -520,7 +787,10 @@ fn covers_again(frame: &Frame, last: &Safe, area: &Area, covers: Vec<Cover>) -> 
         parts.map(|rest| part(cover, rest))
     });
     let inside = last.covers.iter().zip(&then);
-    let inside = inside.filter_map(|(cover, whole)| Some(part(cover, whole.and(area)?)));
+    let inside = inside.filter_map(|(cover, whole)| {
+        let now = whole.shifted(way, frame)?;
+        Some(part(cover, now.and(area)?))
+    });
     outside.chain(inside).collect()
 }
 
@@ -652,25 +922,133 @@ impl Safe {
         self.grey.get_or_init(|| Grey::new(&self.frame))
     }
 
-    /// How the open cells may have gone since. `places` are those of secrets.
-    fn ways(&self, now: &Grey, open: &[Open], places: &HashMap<Name, Vec<Area>>) -> Vec<Way> {
-        let mut ways: Vec<Way> = ways(now, self.grey(), open)
+    /// How the open cells may have gone since.
+    fn ways(&self, now: &Grey, open: &[Open], notes: &Notes, doubtful: &[Cover]) -> Ways {
+        let mut windows = HashMap::new();
+        for &window in &notes.windows {
+            let own = open
+                .iter()
+                .filter(|open| open.window(doubtful) == Some(window));
+            let own: Vec<&Open> = own.collect();
+            let way = self.way_of(window, &notes.corners);
+            let way = way.and_then(|way| moved_near(now, self.grey(), &own, way));
+            if let Some(way) = way.filter(|way| *way != (0, 0)) {
+                windows.insert(window, way);
+            }
+        }
+        // What went along with its window says nothing about how anything else went.
+        let is_known = |open: &Open| {
+            let way = open
+                .window(doubtful)
+                .and_then(|window| windows.get(&window));
+            way.is_some_and(|way| open.difference(now, self.grey(), *way, ALIKE).is_some())
+        };
+        let rest: Vec<&Open> = open.iter().filter(|open| !is_known(open)).collect();
+        let mut all: Vec<Way> = ways(now, self.grey(), &rest)
             .into_iter()
             .map(|way| (0, way))
             .collect();
-        for (name, now) in places {
+        for (name, now) in &notes.places {
             let Some(then) = self.places.get(name) else {
                 continue;
             };
             let off = |now: usize, then: usize| now as isize - then as isize;
             let (now, then) = (&now[0], &then[0]);
             let way = (off(now.x.0, then.x.0), off(now.y.0, then.y.0));
-            if !ways.contains(&way) && ways.len() < 8 {
-                ways.push(way);
+            if !all.contains(&way) && all.len() < 8 {
+                all.push(way);
             }
         }
-        ways
+        Ways { all, windows }
     }
+
+    /// How far the system says that a window went since.
+    fn way_of(&self, window: u64, now: &Corners) -> Option<Way> {
+        let (now, then) = (now.get(&window)?, self.corners.get(&window)?);
+        Some((now.0 - then.0, now.1 - then.1))
+    }
+}
+
+/// How things may have moved from one picture to another.
+struct Ways {
+    all: Vec<Way>,
+    /// The ways of windows that went somewhere.
+    windows: HashMap<u64, Way>,
+}
+
+impl Ways {
+    /// Those that a cell may have gone, the most likely one first.
+    fn of(&self, open: &Open, doubtful: &[Cover]) -> impl Iterator<Item = Way> {
+        let own = open.window(doubtful);
+        let own = own.and_then(|window| self.windows.get(&window).copied());
+        own.into_iter().chain(self.all.iter().copied())
+    }
+}
+
+/// How far a window went, if most of what there is to see in its cells says the same. The system said
+/// `about` that far, but a picture can show a window where it was a moment before.
+fn moved_near(now: &Grey, before: &Grey, own: &[&Open], about: Way) -> Option<Way> {
+    /// How far off that can be, in pixels.
+    const NEAR: isize = 48;
+    /// So many cells are asked, and so many have to say the same.
+    const ASKED: usize = 8;
+    const AGREE: usize = 3;
+    let says = own.iter().filter(|open| open.contrast > CONTRAST);
+    let all: Vec<&Open> = says.copied().collect();
+    let same = |open: &Open, way: Way| open.difference(now, before, way, ALIKE / 3.0).is_some();
+    // Something in front of the window, such as the Dock, doesn't move along.
+    let moved = all.iter().copied().filter(|open| !same(open, (0, 0)));
+    let mut cells: Vec<&Open> = moved.collect();
+    // Some of it can have changed without a move.
+    let is_still = all.len() >= AGREE && 4 * cells.len() <= all.len();
+    if is_still && (cells.is_empty() || about == (0, 0)) {
+        return Some((0, 0));
+    }
+    cells.sort_unstable_by(|a, b| b.contrast.total_cmp(&a.contrast));
+    // Next to each other, they may all be a part of something new.
+    let apart = (cells.len() / ASKED).max(1);
+    let cells: Vec<&Open> = cells.into_iter().step_by(apart).take(ASKED).collect();
+    if cells.len() < AGREE {
+        return None;
+    }
+    let mut near: Vec<Way> = (-NEAR..=NEAR)
+        .flat_map(|x| (-NEAR..=NEAR).map(move |y| (x, y)))
+        .collect();
+    near.sort_unstable_by_key(|(x, y)| x * x + y * y);
+    let mut most = None;
+    for open in &cells {
+        let near = near.iter().map(|(x, y)| (about.0 + x, about.1 + y));
+        let Some((_, way)) = open.best(now, before, near, ALIKE / 3.0) else {
+            continue;
+        };
+        let agree = cells.iter().filter(|open| same(open, way)).count();
+        if agree >= AGREE && most.is_none_or(|(count, _)| agree > count) {
+            most = Some((agree, way));
+        }
+        // The edge of something looks the same a bit further along it, so a few can be wrong together.
+        if 2 * agree > cells.len() {
+            break;
+        }
+    }
+    most.map(|(_, way)| way)
+}
+
+fn corners(windows: &[SeenWindow], frame: &Frame) -> Corners {
+    let desktop = &frame.desktop;
+    let scale = (
+        f64::from(frame.width) / desktop.w,
+        f64::from(frame.height) / desktop.h,
+    );
+    let usable = windows.iter().filter(|window| window.frame.is_usable());
+    let corner = |window: &SeenWindow| {
+        let (x, y) = (window.frame.x - desktop.x, window.frame.y - desktop.y);
+        let way = (
+            (x * scale.0).round() as isize,
+            (y * scale.1).round() as isize,
+        );
+        (window.id, way)
+    };
+    usable.map(corner).collect()
 }
 
 /// What is left of these without what is in `cuts`.
@@ -700,7 +1078,7 @@ fn limit(open: &[Open], found: &[Option<(f32, Way)>]) -> f32 {
 }
 
 /// Splits places into cells. What is under `sure` ones doesn't matter.
-fn open(places: &[Area], sure: &[Area], frame: &Frame, grey: &Grey) -> Vec<Open> {
+pub(crate) fn open(places: &[Area], sure: &[Area], frame: &Frame, grey: &Grey) -> Vec<Open> {
     let Some(all) = places.iter().copied().reduce(Area::hull) else {
         return Vec::new();
     };
@@ -751,6 +1129,19 @@ impl Area {
         })
     }
 
+    /// The part inside the frame of an area with this top left corner.
+    pub fn at(corner: Way, size: (usize, usize), frame: &Frame) -> Option<Self> {
+        let along = |from: isize, size: usize, most: u32| {
+            let new = |at: isize| at.clamp(0, most as isize) as usize;
+            let (from, to) = (new(from), new(from + size as isize));
+            (from < to).then_some((from, to))
+        };
+        Some(Self {
+            x: along(corner.0, size.0, frame.width)?,
+            y: along(corner.1, size.1, frame.height)?,
+        })
+    }
+
     /// The place to cover, so that this gets painted.
     pub fn covered(&self, frame: &Frame) -> Rect {
         covered_by_paint(self.x.0..self.x.1, self.y.0..self.y.1, frame)
@@ -760,7 +1151,7 @@ impl Area {
         (self.x.1 - self.x.0) * (self.y.1 - self.y.0)
     }
 
-    fn hull(self, other: Self) -> Self {
+    pub fn hull(self, other: Self) -> Self {
         Self {
             x: (self.x.0.min(other.x.0), self.x.1.max(other.x.1)),
             y: (self.y.0.min(other.y.0), self.y.1.max(other.y.1)),
@@ -781,7 +1172,7 @@ impl Area {
         }
     }
 
-    fn holds(&self, other: &Self) -> bool {
+    pub fn holds(&self, other: &Self) -> bool {
         self.x.0 <= other.x.0
             && self.x.1 >= other.x.1
             && self.y.0 <= other.y.0
@@ -836,7 +1227,7 @@ impl Area {
     }
 
     /// Where this was in a picture from which everything went by `way`, if all of it was inside.
-    fn before(&self, way: Way, (width, height): (usize, usize)) -> Option<Self> {
+    pub fn before(&self, way: Way, (width, height): (usize, usize)) -> Option<Self> {
         let along = |(from, to): (usize, usize), way: isize, size: usize| {
             let (from, to) = (from.checked_add_signed(-way)?, to.checked_add_signed(-way)?);
             (to <= size).then_some((from, to))
@@ -849,10 +1240,10 @@ impl Area {
 }
 
 /// A cell with places that aren't filled yet, each with the number of the cover it is from.
-struct Open {
-    cell: Area,
+pub(crate) struct Open {
+    pub cell: Area,
     /// How far its pixels are from their average.
-    contrast: f32,
+    pub contrast: f32,
     parts: Vec<(usize, Area)>,
     /// Whether a picture looked like it. What is left of it then was covered in that picture or
     /// outside of it.
@@ -866,10 +1257,21 @@ struct Open {
 pub(crate) const ALIKE: f32 = 0.45;
 
 impl Open {
+    /// The window that it is in, if there is only one place in it.
+    fn window(&self, doubtful: &[Cover]) -> Option<u64> {
+        self.parts.first().map(|(i, _)| doubtful[*i].window)
+    }
+
     /// How this cell may have moved here since `before`, and how much it differs then.
-    fn best(&self, now: &Grey, before: &Grey, ways: &[Way], limit: f32) -> Option<(f32, Way)> {
+    fn best(
+        &self,
+        now: &Grey,
+        before: &Grey,
+        ways: impl Iterator<Item = Way>,
+        limit: f32,
+    ) -> Option<(f32, Way)> {
         let mut best: Option<(f32, Way)> = None;
-        for &way in ways {
+        for way in ways {
             let limit = best.map_or(limit, |best| best.0);
             if let Some(difference) = self.difference(now, before, way, limit) {
                 best = Some((difference, way));
@@ -883,7 +1285,7 @@ impl Open {
 
     /// How much this cell differs from where it was before it went by `way`, unless that is more
     /// than `limit`.
-    fn difference(&self, now: &Grey, before: &Grey, way: Way, limit: f32) -> Option<f32> {
+    pub fn difference(&self, now: &Grey, before: &Grey, way: Way, limit: f32) -> Option<f32> {
         let old = self.cell.before(way, (before.width, before.height))?;
         let scale = (self.contrast + 1.0) * self.cell.size() as f32;
         let most = (limit * scale) as u32;
@@ -1056,6 +1458,7 @@ pub(crate) fn contrast<'a>(rows: impl Iterator<Item = &'a [u8]> + Clone, count: 
 }
 
 /// The brightness of a picture.
+#[derive(Clone)]
 pub(crate) struct Grey {
     pub width: usize,
     pub height: usize,
@@ -1107,8 +1510,14 @@ impl Grey {
         &self.values[y * self.width + x.0..y * self.width + x.1]
     }
 
+    /// The pixels of an area, row by row.
+    pub fn cut_out(&self, area: &Area) -> Vec<u8> {
+        let rows = (area.y.0..area.y.1).map(|y| self.row(area.x, y));
+        rows.collect::<Vec<_>>().concat()
+    }
+
     /// How far the pixels of a cell are from their average.
-    fn contrast(&self, area: &Area) -> f32 {
+    pub fn contrast(&self, area: &Area) -> f32 {
         let rows = (area.y.0..area.y.1).map(|y| self.row(area.x, y));
         contrast(rows, area.size())
     }
@@ -1118,7 +1527,7 @@ impl Grey {
 pub(crate) const CONTRAST: f32 = 3.0;
 
 /// How far down the open cells may have moved. Always tries not at all.
-fn ways(now: &Grey, before: &Grey, open: &[Open]) -> Vec<isize> {
+pub(crate) fn ways(now: &Grey, before: &Grey, open: &[&Open]) -> Vec<isize> {
     /// Less than this in a row says nothing.
     const DETAIL: u8 = 8;
     /// Fewer cells than this can look alike by chance.
@@ -1129,7 +1538,7 @@ fn ways(now: &Grey, before: &Grey, open: &[Open]) -> Vec<isize> {
     let scale = height.div_ceil(HEIGHT);
     let mut ways = vec![0];
     let says = |open: &&Open| open.contrast > CONTRAST && !open.parts.is_empty();
-    let mut cells: Vec<&Open> = open.iter().filter(says).collect();
+    let mut cells: Vec<&Open> = open.iter().copied().filter(says).collect();
     for _ in 0..WAYS {
         cells.retain(|cell| {
             ways.iter()
@@ -1349,7 +1758,14 @@ mod tests {
 
     /// Fills a frame of which nothing is known, and paints what has to be covered in it.
     fn filled(filler: &mut Filler, mut frame: Frame, windows: &[SeenWindow]) -> Frame {
-        let covers = filler.fill(&mut frame, Vec::new(), vec![cover(ALL)], &[], None, windows);
+        let covers = filler.fill(
+            &mut frame,
+            [Vec::new(), Vec::new(), vec![cover(ALL)]],
+            None,
+            &[],
+            None,
+            windows,
+        );
         paint_covers(&mut frame, &covers);
         filler.show(&frame, &covers);
         frame
@@ -1444,7 +1860,14 @@ mod tests {
             let now = Instant::now();
             let mut step = |after: u64, text: usize, doubtful: Vec<Cover>| {
                 let mut frame = page(now + Duration::from_millis(after), text, 0);
-                let covers = filler.fill(&mut frame, Vec::new(), doubtful, &[], None, &windows);
+                let covers = filler.fill(
+                    &mut frame,
+                    [Vec::new(), Vec::new(), doubtful],
+                    None,
+                    &[],
+                    None,
+                    &windows,
+                );
                 paint_covers(&mut frame, &covers);
                 filler.show(&frame, &covers);
                 frame
@@ -1540,7 +1963,14 @@ mod tests {
         let mut frame = list(0, 8);
         let resting = [start.clone()];
         let covers = vec![start.clone()];
-        let covers = filler.fill(&mut frame, covers, Vec::new(), &resting, None, &[]);
+        let covers = filler.fill(
+            &mut frame,
+            [covers, Vec::new(), Vec::new()],
+            None,
+            &resting,
+            None,
+            &[],
+        );
         paint_covers(&mut frame, &covers);
         filler.show(&frame, &covers);
 
@@ -1552,7 +1982,14 @@ mod tests {
             let mut frame = truth.clone();
             let doubtful = vec![cover(ALL)];
             let covers = vec![start.clone()];
-            let covers = filler.fill(&mut frame, covers, doubtful, &[], None, &[window(ALL)]);
+            let covers = filler.fill(
+                &mut frame,
+                [covers, Vec::new(), doubtful],
+                None,
+                &[],
+                None,
+                &[window(ALL)],
+            );
             paint_covers(&mut frame, &covers);
             filler.show(&frame, &covers);
 
@@ -1570,6 +2007,394 @@ mod tests {
         }
     }
 
+    /// A window with lines of text, where its top left corner is at `x` and `y`.
+    fn window_at(captured: Instant, (left, top): (usize, usize)) -> Frame {
+        let mut frame = page(captured, 0, 0);
+        frame.pixels.fill(240);
+        for (y, x) in
+            (top..top + 160).flat_map(|y| (left..(left + 200).min(SIZE.0)).map(move |x| (y, x)))
+        {
+            let own = pixel(1, x - left, y - top);
+            frame.pixels[(y * SIZE.0 + x) * 4..][..4].copy_from_slice(&own);
+        }
+        frame
+    }
+
+    /// Drags a window with a secret. The system says that it is `off` pixels further right than the
+    /// picture shows, and `rough` is how far around its place the secret may be. `along` is where its left
+    /// edge is in each frame. With `is_exact`, only the secret gets covered. Returns how many pixels were
+    /// covered in each frame.
+    fn drag(off: usize, rough: f64, along: impl Fn(usize) -> usize, is_exact: bool) -> Vec<usize> {
+        let mut filler = Filler::default();
+        let now = Instant::now();
+        let secret =
+            |(x, y): (usize, usize)| Rect::new(x as f64 + 60.0, y as f64 + 42.0, 90.0, 16.0);
+        let whole = |(x, y): (usize, usize)| Rect::new(x as f64, y as f64, 200.0, 160.0);
+        let start = (along(0), 20);
+        let mut frame = window_at(now, start);
+        let covers = vec![cover(secret(start))];
+        let resting = covers.clone();
+        let windows = [window(whole(start))];
+        let covers = filler.fill(
+            &mut frame,
+            [covers, Vec::new(), Vec::new()],
+            None,
+            &resting,
+            None,
+            &windows,
+        );
+        paint_covers(&mut frame, &covers);
+        filler.show(&frame, &covers);
+
+        let mut counts = Vec::new();
+        for step in 1..=12 {
+            let place = (along(step), 20 + 5 * step);
+            let mut frame = window_at(now + Duration::from_millis(33 * step as u64), place);
+            let around = vec![cover(secret(place).inflated(rough))];
+            let doubtful = vec![cover(whole(place).inflated(rough))];
+            let windows = [window(whole((place.0 + off, place.1)))];
+            let (doubtful, loose) = match is_exact {
+                true => {
+                    let places = doubtful;
+                    let readings = Vec::new();
+                    (Vec::new(), Some(Loose { places, readings }))
+                }
+                false => (doubtful, None),
+            };
+            let covers = filler.fill(
+                &mut frame,
+                [Vec::new(), around, doubtful],
+                loose,
+                &[],
+                None,
+                &windows,
+            );
+            paint_covers(&mut frame, &covers);
+            filler.show(&frame, &covers);
+            let is_covered = |x: usize, y: usize| at(&frame, x, y)[3] == 0xFF;
+            let own = secret(place);
+            let (x, y) = (own.x as usize, own.y as usize);
+            let own = (y..y + 16).flat_map(|y| (x..(x + 90).min(SIZE.0)).map(move |x| (x, y)));
+            assert!(
+                own.into_iter().all(|(x, y)| is_covered(x, y)),
+                "step {step}"
+            );
+            let all = (0..SIZE.1).flat_map(|y| (0..SIZE.0).map(move |x| (x, y)));
+            counts.push(all.filter(|&(x, y)| is_covered(x, y)).count());
+        }
+        counts
+    }
+
+    /// A page scrolls down and back up, with a secret in every fourth line or so. Readings are late, and
+    /// say where those are in whole pixels.
+    #[test]
+    fn covers_stay_on_the_secrets_of_a_page_that_scrolls_for_long() {
+        const EVERY: f64 = 80.4;
+        let mut filler = Filler::default();
+        let now = Instant::now();
+        let time = |step: usize| now + Duration::from_millis(33 * step as u64);
+        let scroll = |step: usize| match step.saturating_sub(5) {
+            step @ ..60 => 7 * step,
+            step => 7 * (120 - step),
+        };
+        let secrets = |scroll: usize| {
+            let visible = |key: u64| {
+                let y = EVERY * key as f64 + 40.0 - scroll as f64;
+                let rect = Rect::new(60.0, y, 90.0, 18.0);
+                let is_visible = y >= 0.0 && y + 18.0 <= SIZE.1 as f64;
+                is_visible.then_some((key, rect))
+            };
+            (0..12).filter_map(visible).collect::<Vec<_>>()
+        };
+        let named = |(key, rect): (u64, Rect)| Cover { key, ..cover(rect) };
+        let reading = |step: usize| Sight {
+            started: time(step),
+            covers: secrets(scroll(step.saturating_sub(4)))
+                .into_iter()
+                .map(|(key, rect)| {
+                    // The page can move on while it is read.
+                    let off = (step / 4 + key as usize) % 3;
+                    let y = rect.y.round() + off as f64 / 2.0;
+                    named((key, Rect::new(rect.x, y, rect.w, rect.h)))
+                })
+                .collect(),
+            away: Vec::new(),
+        };
+        for step in 0..100 {
+            let mut frame = page(time(step), 0, scroll(step));
+            // Text never looks exactly the same twice, so what new secrets look like stays unknown.
+            for pixel in frame.pixels.as_chunks_mut::<4>().0 {
+                pixel[1] = pixel[1].saturating_add((step % 2 * 3) as u8);
+            }
+            let own: Vec<Cover> = secrets(scroll(step)).into_iter().map(named).collect();
+            let is_resting = step <= 5;
+            let readings: Vec<Sight> = (step.saturating_sub(4)..step + 16)
+                .filter(|step| step % 4 == 0)
+                .map(reading)
+                .collect();
+            // Anywhere up or down.
+            let loose = readings.iter().flat_map(|r| &r.covers).map(|cover| Cover {
+                rect: Rect::new(cover.rect.x, 0.0, cover.rect.w, SIZE.1 as f64),
+                ..cover.clone()
+            });
+            let loose = Loose {
+                places: if is_resting {
+                    Vec::new()
+                } else {
+                    loose.collect()
+                },
+                readings,
+            };
+            let covers = if is_resting { own.clone() } else { Vec::new() };
+            let resting = covers.clone();
+            let covers = filler.fill(
+                &mut frame,
+                [covers, Vec::new(), Vec::new()],
+                Some(loose),
+                &resting,
+                None,
+                &[window(ALL)],
+            );
+            paint_covers(&mut frame, &covers);
+            filler.show(&frame, &covers);
+            for cover in &own {
+                let y = cover.rect.y as usize;
+                let shown = (y..y + 18).filter(|y| at(&frame, 100, *y)[3] != 0xFF);
+                assert_eq!(shown.count(), 0, "step {step}, {}", cover.key);
+            }
+            let all = (0..SIZE.1).filter(|y| at(&frame, 100, *y)[3] == 0xFF);
+            assert!(all.count() <= 4 * 28, "step {step}");
+        }
+    }
+
+    /// Someone types an address below a chat when a message arrives there. Then the chat moves up, and
+    /// the field with the address doesn't.
+    #[test]
+    fn what_someone_types_stays_covered_while_the_page_above_it_moves() {
+        const FIELD: usize = 200;
+        let mut filler = Filler::default();
+        let now = Instant::now();
+        let time = |step: usize| now + Duration::from_millis(33 * step as u64);
+        let scroll = |step: usize| if step < 14 { 0 } else { 36 };
+        let named = |key, y: usize, w| Cover {
+            key,
+            ..cover(Rect::new(60.0, y as f64, w, 18.0))
+        };
+        let secrets = |step: usize| {
+            // With its last letter, it is another one.
+            let typed = match step {
+                ..8 => named(8, FIELD, 80.0),
+                _ => named(9, FIELD, 90.0),
+            };
+            let up = scroll(step);
+            let mut all = vec![named(1, 80 - up, 90.0), named(2, 140 - up, 90.0), typed];
+            if up > 0 {
+                all.push(named(3, 176 - up, 90.0));
+            }
+            all
+        };
+        for step in 0..32 {
+            let mut frame = page(time(step), 0, scroll(step));
+            let below = page(time(step), 1, 0);
+            let from = (FIELD - 20) * SIZE.0 * 4;
+            frame.pixels[from..].copy_from_slice(&below.pixels[from..]);
+            let is_resting = step < 6;
+            let readings = (step.saturating_sub(4)..step + 16).filter(|step| step % 4 == 0);
+            let readings = readings.map(|step| Sight {
+                started: time(step),
+                covers: secrets(step.saturating_sub(2)),
+                away: Vec::new(),
+            });
+            let readings: Vec<Sight> = readings.collect();
+            let covers = match is_resting {
+                true => secrets(step),
+                false => readings.iter().flat_map(|r| r.covers.clone()).collect(),
+            };
+            let resting = if is_resting {
+                covers.clone()
+            } else {
+                Vec::new()
+            };
+            let mut places = Vec::new();
+            if !is_resting {
+                places.push(named(1, 0, SIZE.0 as f64));
+            }
+            let covers = filler.fill(
+                &mut frame,
+                [covers, Vec::new(), Vec::new()],
+                Some(Loose { places, readings }),
+                &resting,
+                None,
+                &[window(ALL)],
+            );
+            paint_covers(&mut frame, &covers);
+            filler.show(&frame, &covers);
+            let end = if step < 8 { 140 } else { 150 };
+            let shown = (60..end).filter(|x| at(&frame, *x, FIELD + 8)[3] != 0xFF);
+            assert_eq!(shown.count(), 0, "step {step}");
+        }
+    }
+
+    #[test]
+    fn only_the_secret_in_a_dragged_window_is_covered() {
+        // The picture can be a moment older than what the system says.
+        for off in [0, 12] {
+            let counts = drag(off, 24.0, |step| 20 + 9 * step, false);
+            assert!(
+                counts.iter().all(|count| *count < 3000),
+                "{off}: {counts:?}"
+            );
+        }
+    }
+
+    /// A list scrolls by exactly one row. Its rows only differ in one letter, so where the secret was, there
+    /// is now something that looks nearly the same.
+    #[test]
+    fn a_text_that_differs_in_one_letter_is_not_taken_for_the_secret() {
+        let list = |captured: Instant, first: usize| {
+            let mut frame = page(captured, 0, 0);
+            for (y, x) in (0..SIZE.1).flat_map(|y| (0..SIZE.0).map(move |x| (y, x))) {
+                let is_own = (138..147).contains(&x);
+                let text = if is_own { first + y / 20 + 1 } else { 0 };
+                let own = if (60..150).contains(&x) {
+                    pixel(text, x, y % 20)
+                } else {
+                    [250; 4]
+                };
+                frame.pixels[(y * SIZE.0 + x) * 4..][..4].copy_from_slice(&own);
+            }
+            frame
+        };
+        let secret = |first: usize| Rect::new(60.0, (100 - 20 * first) as f64, 90.0, 20.0);
+        let mut filler = Filler::default();
+        let now = Instant::now();
+        for step in 0..=8 {
+            let first = usize::from(step > 5);
+            let time = |step: u64| now + Duration::from_millis(33 * step);
+            let mut frame = list(time(step), first);
+            let reading = |at: u64, first: usize| Sight {
+                started: time(at),
+                covers: vec![cover(secret(first))],
+                away: Vec::new(),
+            };
+            let resting = if step < 5 {
+                vec![cover(secret(0))]
+            } else {
+                Vec::new()
+            };
+            let column = Rect::new(60.0, 0.0, 90.0, SIZE.1 as f64);
+            let places = if step < 5 {
+                Vec::new()
+            } else {
+                vec![cover(column)]
+            };
+            let readings = vec![reading(4, 0), reading(12, 1)];
+            let covers = filler.fill(
+                &mut frame,
+                [resting.clone(), Vec::new(), Vec::new()],
+                Some(Loose { places, readings }),
+                &resting,
+                None,
+                &[window(ALL)],
+            );
+            paint_covers(&mut frame, &covers);
+            filler.show(&frame, &covers);
+            let y = secret(first).y as usize + 10;
+            assert!(
+                (60..150).all(|x| at(&frame, x, y)[3] == 0xFF),
+                "step {step}"
+            );
+            let above = at(&frame, 100, 30)[3];
+            assert_ne!(above, 0xFF, "step {step}: only the secret is covered");
+        }
+    }
+
+    /// More and more of a secret shows, so readings have it in several sizes, but each of its places is
+    /// known. Something else moves in another window.
+    #[test]
+    fn a_window_in_which_every_place_is_known_keeps_moving() {
+        let mut filler = Filler::default();
+        let now = Instant::now();
+        let time = |step: u64| now + Duration::from_millis(33 * step);
+        let secret = |step: u64| {
+            let grown = step.saturating_sub(2) as f64;
+            cover(Rect::new(
+                60.0,
+                40.0,
+                40.0 + 6.0 * grown,
+                10.0 + 2.0 * grown,
+            ))
+        };
+        let (left, right) = (
+            Rect::new(0.0, 0.0, 192.0, 256.0),
+            Rect::new(192.0, 0.0, 192.0, 256.0),
+        );
+        let other = |rect: Rect| Cover {
+            window: 2,
+            key: 9,
+            ..cover(rect)
+        };
+        let windows = [
+            window(left),
+            SeenWindow {
+                id: 2,
+                ..window(right)
+            },
+        ];
+        for step in 0..8 {
+            let truth = page(time(step), step as usize, 0);
+            let mut frame = truth.clone();
+            let is_resting = step < 2;
+            let row = other(Rect::new(210.0, 100.0, 90.0, 16.0));
+            let covers = vec![secret(step), row.clone()];
+            let resting = if is_resting {
+                covers.clone()
+            } else {
+                Vec::new()
+            };
+            let places = if is_resting {
+                Vec::new()
+            } else {
+                vec![other(Rect::new(210.0, 60.0, 90.0, 80.0))]
+            };
+            let readings = [step.saturating_sub(1), step + 1].map(|at| Sight {
+                started: time(at),
+                covers: vec![secret(at), row.clone()],
+                away: Vec::new(),
+            });
+            let readings = Vec::from(readings);
+            let covers = filler.fill(
+                &mut frame,
+                [covers, Vec::new(), Vec::new()],
+                Some(Loose { places, readings }),
+                &resting,
+                None,
+                &windows,
+            );
+            paint_covers(&mut frame, &covers);
+            filler.show(&frame, &covers);
+            let own = secret(step).rect;
+            for (x, y) in (0..256).flat_map(|y| (0..192).map(move |x| (x, y))) {
+                let (left, top) = (x as f64, y as f64);
+                let is_own =
+                    left >= own.x && left < own.right() && top >= own.y && top < own.bottom();
+                let is_near = own
+                    .inflated(12.0)
+                    .intersection(&Rect::new(left, top, 1.0, 1.0));
+                if is_own {
+                    assert_eq!(at(&frame, x, y)[3], 0xFF, "step {step}: {x}, {y}");
+                } else if is_near.is_none() {
+                    assert_eq!(at(&frame, x, y), at(&truth, x, y), "step {step}: {x}, {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_secret_that_comes_back_over_the_edge_is_covered_as_a_whole() {
+        drag(0, 24.0, |step| SIZE.0 - 140 - 9 * step, true);
+    }
+
     #[test]
     fn what_has_to_stay_hidden_never_shows() {
         /// Marks what nobody may see. The filler doesn't look at this byte.
@@ -1582,9 +2407,11 @@ mod tests {
         };
         let now = Instant::now();
         // With these, each rule about what viewers may see is broken when it is left out. From 200 on,
-        // some covers are rows close together, as where a column of secrets scrolls.
-        for round in [100, 102, 200, 201, 203] {
-            let is_stacked = round >= 200;
+        // some covers are rows close together, as where a column of secrets scrolls. From 300 on, the
+        // system says that the window moves, and what is known about its secrets is rough.
+        for round in [100, 102, 200, 201, 203, 1000, 1006, 1022] {
+            let is_stacked = (200..300).contains(&round);
+            let is_dragged = round >= 300;
             state.set(round);
             let mut filler = Filler::default();
             let (mut scroll, mut top) = (random(100), random(200));
@@ -1645,6 +2472,20 @@ mod tests {
                     covers.extend([place.clone(), other]);
                 }
                 ahead.push(place.clone());
+                let mut rough = Vec::new();
+                let mut room = ALL;
+                if is_dragged {
+                    let around = place.rect.inflated(random(40) as f64);
+                    rough = vec![Cover {
+                        rect: around,
+                        ..place.clone()
+                    }];
+                    rough.extend(some(2));
+                    if random(3) == 0 {
+                        covers.clear();
+                    }
+                    room = ALL.moved(random(9) as f64 * 4.0, top as f64);
+                }
                 let hide = |frame: &mut Frame, covers: &[&[Cover]]| {
                     for area in areas(&covers.concat(), frame).unwrap() {
                         for y in area.y.0..area.y.1 {
@@ -1654,7 +2495,7 @@ mod tests {
                         }
                     }
                 };
-                hide(&mut frame, &[&covers, &doubtful]);
+                hide(&mut frame, &[&covers, &rough, &doubtful]);
                 hide(&mut later, &[&ahead]);
                 let mut buffer = DelayBuffer::new(Duration::ZERO, usize::MAX);
                 buffer.push(later.clone());
@@ -1662,6 +2503,7 @@ mod tests {
                     held: buffer.peek(later.captured).unwrap(),
                     covers: ahead,
                     resting: vec![place.clone()],
+                    windows: vec![window(room)],
                 };
                 let ahead = (random(2) == 0).then_some(ahead);
                 // When an app is late to say that something has moved, this is wrong.
@@ -1670,9 +2512,16 @@ mod tests {
                     _ => place,
                 };
                 let resting: Vec<Cover> = resting.then_some(rests).into_iter().collect();
-                let windows = [window(ALL)];
+                let windows = [window(room)];
                 let windows = &windows[..random(2)];
-                let covers = filler.fill(&mut frame, covers, doubtful, &resting, ahead, windows);
+                let covers = filler.fill(
+                    &mut frame,
+                    [covers, rough, doubtful],
+                    None,
+                    &resting,
+                    ahead,
+                    windows,
+                );
                 paint_covers(&mut frame, &covers);
                 filler.show(&frame, &covers);
                 let shown = frame.pixels.as_chunks::<4>().0;

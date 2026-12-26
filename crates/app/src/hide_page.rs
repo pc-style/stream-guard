@@ -157,7 +157,16 @@ fn kinds(app: &App, ui: &mut Ui, at: Pos2, width: f32, config: &Config, view: &V
 fn on_secret(app: &App, ui: &mut Ui, at: Pos2, width: f32, config: &Config) {
     let mut top = heading(ui, at, "When private text appears");
     for (option, label, detail) in [
-        (OnSecret::CoverSecret, "Cover only the text", ""),
+        (
+            OnSecret::CoverSecret,
+            "Cover the text",
+            "and around it while it moves",
+        ),
+        (
+            OnSecret::CoverOnlySecret,
+            "Cover only the text",
+            "can leak while it moves",
+        ),
         (
             OnSecret::CoverPicture,
             "Cover the whole picture",

@@ -40,6 +40,12 @@ Viewers get your screen this much later. PII Guard needs the time to look for pr
 
 Under **Own phrases**, add anything else that must not show, such as your name, street or a client. Capital letters and accents don't matter, and a phrase is also found inside longer words. The list shows at most the first letter of a phrase, until you click the eye next to it.
 
-**When private text appears** has two choices. **Cover only the text** is the normal one. **Cover the whole picture** hides everything as soon as something private shows, and waits until you show the picture again.
+**When private text appears** has three choices:
+
+| Choice | What viewers see |
+| --- | --- |
+| Cover the text | The normal one. While something moves, the area around private text can be covered too, until PII Guard knows where the text is. |
+| Cover only the text | Tries to keep nearby text visible. On Linux, covers can widen during window drags and when lines enter or leave the screen. **Private text can show while something moves.** See [how often that happened in tests](covers.md#when-only-the-text-is-covered). |
+| Cover the whole picture | Everything is hidden as soon as something private shows, until you show the picture again. |
 
 The app, the [OBS source](obs.md) and the [command line](command-line.md) share what to hide. The OBS source has a **Delay** of its own in its properties.

@@ -34,8 +34,11 @@ pub struct Config {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OnSecret {
+    /// Also covers where the secret may have moved, until that is known.
     #[default]
     CoverSecret,
+    /// Prefers tighter covers at the risk of exposing text while it moves.
+    CoverOnlySecret,
     /// Cover the whole picture, and keep it covered until the user says it is safe.
     CoverPicture,
 }
