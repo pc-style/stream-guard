@@ -6,3 +6,10 @@
   --blume-border: #e3e6ea;
   --blume-code-background: #fff;
 }
+:root[data-theme="dark"] {
+  --blume-foreground: #edf0f5;
+  --blume-muted: #242930;
+  --blume-muted-foreground: #adb6c4;
+  --blume-border: #30353d;
+  --blume-code-background: #191d23;
+}

@@ -27,7 +27,7 @@ const start = $("#txt").value;
 const files = {
   open: "note",
   note: start,
-  env: ["# do not open on stream", "PAY_KEY=sk" + "_live_" + "9fQ2teaPot71kWz", "DB_HOST=203.0.113.24", "DB_PASSWORD" + "=mleko-i-" + "chleb7", "MAIL_FROM=ola.zyla@example.com"].join("\n"),
+  env: ["PAY_KEY=sk" + "_live_" + "9fQ2teaPot71kWz", "DB_HOST=203.0.113.24", "DB_PASSWORD" + "=mleko-i-" + "chleb7", "MAIL_FROM=ola.zyla@example.com"].join("\n"),
 };
 const txt = $("#txt"), stream = $("#s-txt");
 
@@ -116,13 +116,15 @@ $("#b-msg").onclick = () => {
 };
 
 $("#mine").addEventListener("pointermove", e => {
-  const r = $("#mine").getBoundingClientRect(), x = 62 + (e.clientX - r.left) / r.width * 640, y = 58 + (e.clientY - r.top) / r.height * 384;
+  const r = $("#mine").getBoundingClientRect(), editor = $("#s-ed");
+  const x = editor.offsetLeft + (e.clientX - r.left) / r.width * editor.offsetWidth;
+  const y = editor.offsetTop + (e.clientY - r.top) / r.height * editor.offsetHeight;
   later(() => { $("#s-ptr").style.cssText = `opacity:1;transform:translate(${x - 6}px,${y - 3}px)`; });
 });
 
 // On a phone, viewers get a closer look at the note.
 new ResizeObserver(([{ contentRect: { width } }]) => {
-  $("#player").style.setProperty("--k", width / (innerWidth > 820 ? 1280 : 800));
+  $("#player").style.setProperty("--k", width / (innerWidth > 820 ? 1280 : 720));
 }).observe($("#player"));
 
 // Chat only knows what the stream showed.
@@ -141,12 +143,12 @@ const LINES = {
   plain: [[["pan_ziemniak", "that part we can read"]]],
   more: [[["mild_salsa", "grey again"]], [["tabs4ever", "nice rectangle"]], [["lagspike_liz", "i pay for hd and this is what i get"]]],
 };
-const used = {}, queue = [], seen = new Set(["email:0"]);
+const used = {}, queue = [], seen = new Set(["email:0", "card:0"]);
 let talking = false, plain = false, inEnv = false;
 
 function line(name, text, you) {
   const li = document.createElement("li"), log = $("#log");
-  li.innerHTML = `<b style="color:${you ? "var(--accent)" : WHO[name]}">${name}</b>&ensp;${esc(text)}`;
+  li.innerHTML = `<b style="--who:${you ? "var(--accent)" : WHO[name]}">${name}</b>&ensp;${esc(text)}`;
   if (you) li.className = "you";
   log.append(li);
   while (log.children.length > 40) log.firstChild.remove();
@@ -200,7 +202,7 @@ $("#say").onsubmit = e => {
   if (find?.(text).length) { queue.push(["krzychu_od_kabli", "you know chat isn’t covered, right"]); talk(); }
 };
 
-for (const l of [["krzychu_od_kabli", "part 3 of the taxes, let’s go"], ["lagspike_liz", "did we finish part 2"], ["krzychu_od_kabli", "we did not"], ["mild_salsa", "Piekarnia Świt has good rolls"], ["tabs4ever", "what’s their account number"], ["tabs4ever", "asking for a bakery"], ["pan_ziemniak", "“try to leak something” ok go on"], ["mild_salsa", "refund to who"], ["lagspike_liz", "to grey box"], ["pan_ziemniak", "love that guy"]]) line(...l);
+for (const l of [["krzychu_od_kabli", "part 3 of the taxes, let’s go"], ["lagspike_liz", "did we finish part 2"], ["krzychu_od_kabli", "we did not"], ["mild_salsa", "Piekarnia Świt has good rolls"], ["tabs4ever", "what’s their account number"], ["tabs4ever", "asking for a bakery"], ["mild_salsa", "refund to who"], ["lagspike_liz", "to grey box"], ["pan_ziemniak", "love that guy"]]) line(...l);
 // A browser may restore what was typed before a reload.
 if (txt.value !== start) show("note", txt.value, txt.value.length);
 

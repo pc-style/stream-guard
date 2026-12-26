@@ -31,6 +31,7 @@ function page(path, title, description, body, picture = "share-home.png", shows 
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <meta name="theme-color" content="#f7f8f9">
+<script src="/theme.js"></script>
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="PII Guard">
 <meta property="og:url" content="https://stream-guard.pcstyle.dev/${path}">
