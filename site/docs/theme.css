@@ -6,3 +6,16 @@
   --blume-border: #e3e6ea;
   --blume-code-background: #fff;
 }
+:root[data-theme="dark"] {
+  --blume-foreground: #edf0f5;
+  --blume-muted: #242930;
+  --blume-muted-foreground: #adb6c4;
+  --blume-border: #30353d;
+  --blume-code-background: #191d23;
+}
+/* Blume embeds the favicon inline. Follow the page, even when the OS differs. */
+header svg .t { fill: #1f2937; }
+header svg .l { fill: #fff; }
+header svg .c { fill: #a4afc3; }
+[data-theme="dark"] header svg .t { fill: #edf0f5; }
+[data-theme="dark"] header svg .l { fill: #101216; }

@@ -31,6 +31,7 @@ function page(path, title, description, body, picture = "share-home.png", shows 
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <meta name="theme-color" content="#f7f8f9">
+<script src="/theme.js"></script>
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="PII Guard">
 <meta property="og:url" content="https://stream-guard.pcstyle.dev/${path}">
@@ -72,7 +73,9 @@ execFileSync("npm", ["run", "build"], { cwd: "docs", stdio: "inherit" });
 cpSync("docs/dist", "dist/docs", { recursive: true, filter: file => !/_headers$|vercel\.json$|robots\.txt$/.test(file) });
 const scripts = new Set();
 for (const file of readdirSync("dist/docs", { recursive: true }).filter(file => file.endsWith(".html"))) {
-  for (const [, code] of read(`dist/docs/${file}`).matchAll(/<script(?![^>]*(?: src=| type="application\/))[^>]*>([^]*?)<\/script>/g)) {
+  const html = read(`dist/docs/${file}`).replace('</head>', '<script defer src="/theme.js"></script></head>');
+  writeFileSync(`dist/docs/${file}`, html);
+  for (const [, code] of html.matchAll(/<script(?![^>]*(?: src=| type="application\/))[^>]*>([^]*?)<\/script>/g)) {
     scripts.add(`'sha256-${createHash("sha256").update(code).digest("base64")}'`);
   }
 }

@@ -14,11 +14,8 @@ export default defineConfig({
   // Nobody would get the answers.
   feedback: false,
   theme: {
-    accent: "#3b5b8e",
-    background: "#f7f8f9",
-    // The rest of the website is light too.
-    mode: "light",
-    toggle: false,
+    accent: { light: "#3b5b8e", dark: "#aac7f7" },
+    background: { light: "#f7f8f9", dark: "#101216" },
     fonts: {
       display: madefor,
       body: madefor,
