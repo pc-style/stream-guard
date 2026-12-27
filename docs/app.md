@@ -48,4 +48,6 @@ Under **Own phrases**, add anything else that must not show, such as your name, 
 | Cover only the text | Tries to keep nearby text visible. On Linux, covers can widen during window drags and when lines enter or leave the screen. **Private text can show while something moves.** See [how often that happened in tests](covers.md#when-only-the-text-is-covered). |
 | Cover the whole picture | Everything is hidden as soon as something private shows, until you show the picture again. |
 
+**Match background** is experimental and off by default. With either text option, it fills private text with the surrounding color on plain backgrounds. If the colors disagree, it uses the usual pattern. Covers round up to 64-pixel steps, so they can hide nearby text too. Spacing and the cursor can still hint at how long a secret is.
+
 The app, the [OBS source](obs.md) and the [command line](command-line.md) share what to hide. The OBS source has a **Delay** of its own in its properties.

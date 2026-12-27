@@ -2,6 +2,10 @@
 
 Notable changes are documented here.
 
+## 2.0.8
+
+- In **What to hide**, turn on **Match background** to fill private text with the surrounding color. This experimental option is off by default. It rounds cover widths up in 64-pixel steps and uses the usual pattern on busy backgrounds. Nearby text may disappear, and spacing can still hint at the length of a secret.
+
 ## 2.0.7
 
 - Under **What to hide**, **Cover only the text** now tries to keep nearby content visible during motion. It can expose private text, so it’s off by default. The previous setting is now called **Cover the text**. Existing settings keep their behaviour.

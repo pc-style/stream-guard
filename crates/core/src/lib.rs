@@ -22,7 +22,7 @@ pub use fill::{Ahead, Filler, Loose};
 pub use frame::Frame;
 pub use geometry::Rect;
 pub use pages::Sight;
-pub use paint::{paint_all, paint_covers};
+pub use paint::{paint_all, paint_covers, paint_matched};
 pub use reading::{
     Content, Moved, Places, ReadError, ReadRequest, Reading, Run, RunId, TextReader, Unreadable,
     Vague, WindowReading,

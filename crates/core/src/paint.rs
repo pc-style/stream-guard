@@ -1,6 +1,6 @@
 use std::{ops::Range, sync::LazyLock};
 
-use crate::{Cover, Frame, Rect};
+use crate::{Cover, CoverReason, Frame, Rect};
 
 /// Opaque slate (#A4AFC3) in BGRA. It can be told from both white and near-black, and it is rarely
 /// the colour of a selection, an error or an empty area.
@@ -62,6 +62,61 @@ pub fn paint_covers(frame: &mut Frame, covers: &[Cover]) {
             return paint_all(frame);
         };
         fill(frame, columns, rows);
+    }
+}
+
+/// Match flat backgrounds without ever sampling the private pixels. Paint every cover first:
+/// the strip just above one secret may itself contain another secret.
+pub fn paint_matched(frame: &mut Frame, covers: &[Cover]) {
+    paint_covers(frame, covers);
+    if !is_whole(frame) || !frame.desktop.is_usable() {
+        return;
+    }
+    let width = frame.width as usize;
+    let mut patches = Vec::new();
+    for cover in covers {
+        let Some((mut xs, ys)) = pixels_under(&cover.rect, frame) else {
+            return; // Already covered the whole frame.
+        };
+        if xs.is_empty()
+            || ys.is_empty()
+            || cover.anywhere
+            || !matches!(cover.reason, CoverReason::Secret(_))
+        {
+            continue;
+        }
+        // Keep the left edge steady as someone types. Never round down, even at the screen edge.
+        xs.end = width.min(xs.start.saturating_add(xs.len().next_multiple_of(64)));
+        let mut samples = Vec::with_capacity(32);
+        for y in [
+            ys.start.checked_sub(1),
+            (ys.end < frame.height as usize).then_some(ys.end),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for i in 0..16 {
+                let x = xs.start + xs.len() * (2 * i + 1) / 32;
+                let at = (y * width + x) * 4;
+                let [b, g, r, _] = frame.pixels[at..at + 4].try_into().unwrap();
+                samples.push([b, g, r, 255]);
+            }
+        }
+        samples.sort_unstable();
+        let background = samples.get(samples.len() / 2).copied().filter(|colour| {
+            samples.iter().filter(|s| *s == colour).count() * 4 >= samples.len() * 3
+        });
+        patches.push((xs, ys, background));
+    }
+    for (xs, ys, background) in patches {
+        if let Some(colour) = background {
+            for y in ys {
+                let row = &mut frame.pixels[(y * width + xs.start) * 4..(y * width + xs.end) * 4];
+                row.as_chunks_mut::<4>().0.fill(colour);
+            }
+        } else {
+            fill(frame, xs, ys);
+        }
     }
 }
 
@@ -172,6 +227,40 @@ mod tests {
             element: None,
             anywhere: true,
         }
+    }
+
+    #[test]
+    fn matched_covers_hide_width_and_replace_every_private_pixel() {
+        for background in [[255; 4], [22, 18, 16, 255]] {
+            let mut picture = frame(160, 40, Rect::new(0., 0., 160., 40.));
+            let mut secret = cover(13., 10., 12., 10.);
+            secret.reason = CoverReason::Secret(crate::Kind::Email);
+            secret.anywhere = false;
+            for (length, end) in [(12., 74), (58., 74), (59., 138), (146., 160)] {
+                secret.rect.w = length;
+                picture.pixels.as_chunks_mut::<4>().0.fill(background);
+                for row in &mut picture.pixels.as_chunks_mut::<640>().0[7..23] {
+                    row[10 * 4..].fill(0);
+                }
+                paint_matched(&mut picture, std::slice::from_ref(&secret));
+                for row in &picture.pixels.as_chunks::<640>().0[7..23] {
+                    assert_eq!(row[..end * 4], background.repeat(end));
+                    assert!(row[end * 4..].iter().all(|&b| b == 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matched_covers_use_the_pattern_when_the_background_is_unclear() {
+        let mut picture = frame(100, 40, Rect::new(0., 0., 100., 40.));
+        let mut secret = cover(13., 10., 12., 10.);
+        secret.reason = CoverReason::Secret(crate::Kind::Key);
+        secret.anywhere = false;
+        // A second secret occupies the strip above this one. Its colour must not escape.
+        let above = cover(13., 0., 58., 4.);
+        paint_matched(&mut picture, &[secret, above]);
+        assert_covered(&picture, 10..74, 0..23);
     }
 
     /// Checks every pixel: covered inside the given columns and rows, untouched outside them.

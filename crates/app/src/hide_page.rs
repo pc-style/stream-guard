@@ -187,6 +187,20 @@ fn on_secret(app: &App, ui: &mut Ui, at: Pos2, width: f32, config: &Config) {
         }
         top = rect.bottom();
     }
+    if config.on_secret != OnSecret::CoverPicture
+        && choice(
+            ui,
+            Rect::from_min_size(pos2(at.x, top + 4.0), vec2(width, 32.0)),
+            Choice::Any,
+            config.match_background,
+            "Match background",
+            "experimental",
+            "",
+        )
+    {
+        app.settings
+            .change(|config| config.match_background = !config.match_background);
+    }
 }
 
 fn phrases(app: &mut App, ui: &mut Ui, at: Pos2, width: f32, config: &Config) {

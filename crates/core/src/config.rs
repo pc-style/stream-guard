@@ -18,6 +18,7 @@ pub struct Config {
     pub hide: BTreeSet<Kind>,
     pub phrases: Vec<String>,
     pub on_secret: OnSecret,
+    pub match_background: bool,
     /// From 1000 to 10000 when loaded. With less, readings are often not late enough to know where
     /// a secret is, and then its whole window is covered.
     #[serde(deserialize_with = "limited::<_, 1000, 10_000>")]
@@ -61,6 +62,7 @@ impl Default for Config {
             hide: Kind::ALL.into(),
             phrases: Vec::new(),
             on_secret: OnSecret::default(),
+            match_background: false,
             delay_ms: 2000,
             fps: 30,
             max_height: 1080,
@@ -76,6 +78,7 @@ impl fmt::Debug for Config {
             .field("hide", &self.hide)
             .field("phrase_count", &self.phrases.len())
             .field("on_secret", &self.on_secret)
+            .field("match_background", &self.match_background)
             .field("delay_ms", &self.delay_ms)
             .field("fps", &self.fps)
             .field("max_height", &self.max_height)
@@ -312,6 +315,7 @@ mod tests {
             hide: [Kind::Email, Kind::PaymentCard].into(),
             phrases: vec!["Zażółć \"gęślą\"\njaźń".into()],
             on_secret: OnSecret::CoverPicture,
+            match_background: true,
             delay_ms: 3000,
             fps: 60,
             max_height: 720,

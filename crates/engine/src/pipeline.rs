@@ -11,6 +11,7 @@ use std::{
 use pii_guard_core::{
     Ahead, Config, Cover, CoverReason, CoverSet, DelayBuffer, Filler, Frame, Loose, OnSecret,
     Places, ReadError, ReadRequest, Rect, SeenWindow, Timeline, Verdict, paint_all, paint_covers,
+    paint_matched,
 };
 
 use crate::{CaptureError, Display, Output, State, Why, reading::longest_pause};
@@ -245,6 +246,7 @@ impl Pipeline {
             let ahead = (!is_known).then(|| self.look_ahead(frame.captured));
             return Some(Next {
                 starts,
+                match_background: self.config.match_background,
                 frame,
                 state,
                 windows,
@@ -442,6 +444,7 @@ impl Pipeline {
         let (width, height) = self.size;
         Next {
             starts: true,
+            match_background: false,
             frame: Frame {
                 captured,
                 width,
@@ -465,6 +468,7 @@ impl Pipeline {
 pub(crate) struct Next {
     /// Whether nothing before this was checked with the same settings.
     starts: bool,
+    match_background: bool,
     frame: Frame,
     state: State,
     windows: Vec<SeenWindow>,
@@ -484,6 +488,7 @@ impl Next {
     pub(crate) fn paint(self, filler: &mut Filler) -> Output {
         let Self {
             starts,
+            match_background,
             mut frame,
             mut state,
             windows,
@@ -506,7 +511,11 @@ impl Next {
                     ahead,
                     &windows,
                 );
-                paint_covers(&mut frame, covers);
+                if match_background {
+                    paint_matched(&mut frame, covers);
+                } else {
+                    paint_covers(&mut frame, covers);
+                }
                 filler.show(&frame, covers);
             }
             State::Starting { .. } | State::Covered(_) | State::Stopped(_) => {
